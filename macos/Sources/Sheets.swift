@@ -20,10 +20,18 @@ struct ExportSheet: View {
 
     @StateObject private var state = ExportSheetState()
 
+    private let formatOptions: [(id: String, title: String, subtitle: String)] = [
+        ("both", "MD + TXT", ".md & .txt"),
+        ("md", "Markdown", ".md"),
+        ("txt", "Plaintext", ".txt"),
+        ("json", "JSON", ".json"),
+        ("all", "All Formats", ".md, .txt, .json"),
+    ]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("Export Sessions")
                         .font(.system(size: 16, weight: .bold))
                     Text("\(vm.targetSessionsCount) session(s) selected")
@@ -40,14 +48,37 @@ struct ExportSheet: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
 
-                Picker("Format", selection: $state.format) {
-                    Text("Markdown + Plaintext").tag("both")
-                    Text("Markdown (.md)").tag("md")
-                    Text("Plaintext (.txt)").tag("txt")
-                    Text("JSON (.json)").tag("json")
-                    Text("All Formats").tag("all")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 8)], spacing: 8) {
+                    ForEach(formatOptions, id: \.id) { opt in
+                        let selected = state.format == opt.id
+                        Button {
+                            state.format = opt.id
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(opt.title)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                    .lineLimit(1)
+                                Text(opt.subtitle)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(selected ? Color.white.opacity(0.85) : .secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(selected ? Color.indigo : Color.primary.opacity(0.05))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(selected ? Color.indigo : Color.primary.opacity(0.08), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .pickerStyle(.segmented)
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
@@ -57,12 +88,12 @@ struct ExportSheet: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
 
-                HStack {
+                HStack(spacing: 10) {
                     Text(state.outputDir.path)
                         .font(.system(size: 11.5, design: .monospaced))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Button("Choose…") {
                         let panel = NSOpenPanel()
                         panel.canChooseDirectories = true
@@ -77,12 +108,13 @@ struct ExportSheet: View {
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
 
-            HStack(spacing: 16) {
-                Toggle("Include Tool Calls", isOn: $state.includeTools)
-                Toggle("Include Reasoning", isOn: $state.includeReasoning)
-                Toggle("Include System", isOn: $state.includeDeveloper)
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
+                Toggle("Include Tools", isOn: $state.includeTools)
+                Toggle("Reasoning", isOn: $state.includeReasoning)
+                Toggle("System Msgs", isOn: $state.includeDeveloper)
             }
             .font(.system(size: 12))
+            .padding(.horizontal, 2)
 
             if let res = state.exportResult {
                 HStack(spacing: 8) {
@@ -121,8 +153,8 @@ struct ExportSheet: View {
                 .disabled(state.isRunning || vm.targetSessionIDsForAction.isEmpty)
             }
         }
-        .padding(20)
-        .frame(width: 520)
+        .padding(22)
+        .frame(minWidth: 520, idealWidth: 540, maxWidth: 620)
     }
 
     private func runExport() async {
@@ -254,16 +286,28 @@ struct MigrateSheet: View {
                 .font(.system(size: 12))
 
                 if state.targetHarness == "antigravity" {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("Antigravity Mode:")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
-                        Picker("Mode", selection: $state.agyMode) {
-                            Text("Bundle (Markdown)").tag("bundle")
-                            Text("API (Live)").tag("api")
-                            Text("CLI (agy -p)").tag("cli")
+                        ForEach([("bundle", "Bundle"), ("api", "API"), ("cli", "CLI")], id: \.0) { modeId, label in
+                            let selected = state.agyMode == modeId
+                            Button {
+                                state.agyMode = modeId
+                            } label: {
+                                Text(label)
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(selected ? Color.indigo : Color.primary.opacity(0.06))
+                                    )
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .pickerStyle(.segmented)
+                        Spacer()
                     }
                 }
 
@@ -332,8 +376,8 @@ struct MigrateSheet: View {
                 .disabled(state.isRunning || vm.targetSessionIDsForAction.isEmpty)
             }
         }
-        .padding(20)
-        .frame(width: 560)
+        .padding(22)
+        .frame(minWidth: 560, idealWidth: 580, maxWidth: 660)
     }
 
     private func statusColor(_ status: String) -> Color {

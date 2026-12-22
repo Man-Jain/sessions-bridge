@@ -257,7 +257,7 @@ class T3Adapter(HarnessAdapter):
                         raw_text = ""
                     text = (
                         raw_text
-                        if options.keep_boilerplate or role != "user"
+                        if options.keep_boilerplate
                         else strip_harness_boilerplate(raw_text, "t3")
                     )
                     if not text:

@@ -154,7 +154,8 @@ def _parse_antigravity_transcript(
                             ToolEvent(kind="call", name=tname, call_id="", content=body, timestamp=ts)
                         )
 
-            text = str(obj.get("content") or obj.get("response") or obj.get("text") or "").strip()
+            raw_text = str(obj.get("content") or obj.get("response") or obj.get("text") or "").strip()
+            text = raw_text if options.keep_boilerplate else strip_harness_boilerplate(raw_text, "antigravity")
             if text or (options.include_tools and pending_tools and not obj.get("tool_calls")):
                 messages.append(
                     ChatMessage(

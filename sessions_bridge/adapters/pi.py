@@ -208,7 +208,7 @@ def parse_pi_session_file(path: Path, *, options: LoadOptions) -> Optional[Sessi
 
         text = (
             raw_text
-            if options.keep_boilerplate or role != "user"
+            if options.keep_boilerplate
             else strip_harness_boilerplate(raw_text, "pi")
         )
         if not text and not tools and not reasoning:

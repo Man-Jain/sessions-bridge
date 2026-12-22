@@ -14,8 +14,14 @@ BOILERPLATE_TAG_PATTERNS = [
     re.compile(r"<INSTRUCTIONS>.*?</INSTRUCTIONS>", re.DOTALL),
     re.compile(r"<app-context>.*?</app-context>", re.DOTALL),
     re.compile(r"<user_instructions>.*?</user_instructions>", re.DOTALL),
+    re.compile(r"<external_codex_apps_open_page[^>]*>.*?</external_codex_apps_open_page>", re.DOTALL),
+    re.compile(r"<in-app-browser-context[^>]*>.*?</in-app-browser-context>", re.DOTALL),
+    re.compile(r"<response-annotations[^>]*>.*?</response-annotations>", re.DOTALL),
+    re.compile(r"<image\b[^>]*>.*?</image>", re.DOTALL),
     # Antigravity / T3
     re.compile(r"<t3_code_instructions>.*?</t3_code_instructions>", re.DOTALL),
+    re.compile(r"<t3_context[^>]*>.*?</t3_context>", re.DOTALL),
+    re.compile(r"<assistant_citations[^>]*>.*?</assistant_citations>", re.DOTALL),
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL),
     re.compile(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", re.DOTALL),
     re.compile(r"<runtime_info>.*?</runtime_info>", re.DOTALL),
@@ -33,6 +39,11 @@ AGENTS_MD_PREFIX_RE = re.compile(
 USER_REQUEST_WRAPPER_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
 USER_REQUEST_LOWER_RE = re.compile(r"</?user_request>", re.IGNORECASE)
 USER_QUERY_WRAPPER_RE = re.compile(r"</?user_query>", re.IGNORECASE)
+HEARTBEAT_BLOCK_RE = re.compile(r"<heartbeat>(.*?)</heartbeat>", re.DOTALL)
+HEARTBEAT_INSTRUCTIONS_RE = re.compile(r"<instructions>(.*?)</instructions>", re.DOTALL)
+HEARTBEAT_MESSAGE_RE = re.compile(r"<message>(.*?)</message>", re.DOTALL)
+HEARTBEAT_DECISION_RE = re.compile(r"<decision>(.*?)</decision>", re.DOTALL)
+QUESTION_REPLY_RE = re.compile(r"</?send_user_message_question_reply>", re.IGNORECASE)
 
 
 @dataclasses.dataclass
@@ -117,12 +128,31 @@ def normalize_iso_timestamp(ts: Any) -> str:
         return s
 
 
+def _unwrap_heartbeat(match: re.Match[str]) -> str:
+    inner = match.group(1)
+    inst = HEARTBEAT_INSTRUCTIONS_RE.search(inner)
+    if inst:
+        return inst.group(1).strip()
+    msg = HEARTBEAT_MESSAGE_RE.search(inner)
+    if msg:
+        text = msg.group(1).strip()
+        if text:
+            return text
+    dec = HEARTBEAT_DECISION_RE.search(inner)
+    if dec and dec.group(1).strip():
+        return f"[Heartbeat: {dec.group(1).strip()}]"
+    return inner.strip()
+
+
 def strip_harness_boilerplate(text: str, harness: Optional[str] = None) -> str:
-    """Remove harness XML/system wrappers from user prompts."""
+    """Remove harness XML/system wrappers from user and assistant messages."""
     cleaned = text.strip()
     cleaned = AGENTS_MD_PREFIX_RE.sub("", cleaned).strip()
     for pat in BOILERPLATE_TAG_PATTERNS:
         cleaned = pat.sub("", cleaned)
+
+    if "<heartbeat>" in cleaned:
+        cleaned = HEARTBEAT_BLOCK_RE.sub(_unwrap_heartbeat, cleaned)
 
     # For Antigravity/T3 context handoffs, keep only the final `User message:` if wrapped in Context handoff
     if (harness in ("antigravity", "t3", None)) and "Context handoff (full_thread_summary):" in cleaned:
@@ -133,6 +163,7 @@ def strip_harness_boilerplate(text: str, harness: Optional[str] = None) -> str:
     cleaned = USER_REQUEST_WRAPPER_RE.sub("", cleaned)
     cleaned = USER_REQUEST_LOWER_RE.sub("", cleaned)
     cleaned = USER_QUERY_WRAPPER_RE.sub("", cleaned)
+    cleaned = QUESTION_REPLY_RE.sub("", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
 

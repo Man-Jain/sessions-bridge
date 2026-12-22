@@ -730,7 +730,7 @@ struct DetailPaneView: View {
                 } else if let detail = vm.sessionDetail {
                     ScrollView {
                         LazyVStack(spacing: 12) {
-                            ForEach(detail.messages) { msg in
+                            ForEach(Array(detail.messages.enumerated()), id: \.offset) { _, msg in
                                 MessageCardView(msg: msg)
                             }
                         }
@@ -919,9 +919,7 @@ struct MessageCardView: View {
             }
 
             if !msg.text.isEmpty {
-                Text(msg.text)
-                    .font(.system(size: 12.5))
-                    .textSelection(.enabled)
+                MarkdownContentView(markdown: msg.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -940,6 +938,191 @@ struct MessageCardView: View {
                     isUser ? Color.indigo.opacity(0.28) : Color.primary.opacity(0.08),
                     lineWidth: 0.75
                 )
+        )
+    }
+}
+
+final class CopyFeedbackTracker: ObservableObject {
+    @Published var copied = false
+
+    func trigger(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            self?.copied = false
+        }
+    }
+}
+
+private enum MarkdownSegment {
+    case prose(String)
+    case code(language: String, content: String)
+}
+
+private func parseMarkdownSegments(_ input: String) -> [MarkdownSegment] {
+    var segments: [MarkdownSegment] = []
+    var proseLines: [String] = []
+    var codeLines: [String] = []
+    var inCode = false
+    var codeLang = ""
+
+    for rawLine in input.components(separatedBy: .newlines) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("```") {
+            if inCode {
+                segments.append(.code(language: codeLang, content: codeLines.joined(separator: "\n")))
+                codeLines.removeAll()
+                codeLang = ""
+                inCode = false
+            } else {
+                let prose = proseLines.joined(separator: "\n").trimmingCharacters(in: .newlines)
+                if !prose.isEmpty {
+                    segments.append(.prose(prose))
+                }
+                proseLines.removeAll()
+                codeLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                inCode = true
+            }
+        } else if inCode {
+            codeLines.append(rawLine)
+        } else {
+            proseLines.append(rawLine)
+        }
+    }
+
+    if inCode {
+        segments.append(.code(language: codeLang, content: codeLines.joined(separator: "\n")))
+    } else {
+        let prose = proseLines.joined(separator: "\n").trimmingCharacters(in: .newlines)
+        if !prose.isEmpty {
+            segments.append(.prose(prose))
+        }
+    }
+    return segments
+}
+
+private func inlineMarkdownText(_ source: String, font: Font = .system(size: 12.5)) -> Text {
+    let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    if let attributed = try? AttributedString(markdown: source, options: options) {
+        return Text(attributed).font(font)
+    }
+    return Text(source).font(font)
+}
+
+struct MarkdownContentView: View {
+    let markdown: String
+
+    var body: some View {
+        let segments = parseMarkdownSegments(markdown)
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                switch segment {
+                case .code(let language, let content):
+                    CodeBlockCard(language: language, code: content)
+                case .prose(let text):
+                    ProseBlockView(text: text)
+                }
+            }
+        }
+    }
+}
+
+struct ProseBlockView: View {
+    let text: String
+
+    var body: some View {
+        let lines = text.components(separatedBy: .newlines)
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: 3)
+                } else if trimmed == "---" || trimmed == "***" {
+                    Divider().opacity(0.4).padding(.vertical, 3)
+                } else if trimmed.hasPrefix("### ") {
+                    inlineMarkdownText(String(trimmed.dropFirst(4)), font: .system(size: 13.5, weight: .semibold))
+                        .padding(.top, 3)
+                        .textSelection(.enabled)
+                } else if trimmed.hasPrefix("## ") {
+                    inlineMarkdownText(String(trimmed.dropFirst(3)), font: .system(size: 14.5, weight: .bold))
+                        .padding(.top, 4)
+                        .textSelection(.enabled)
+                } else if trimmed.hasPrefix("# ") {
+                    inlineMarkdownText(String(trimmed.dropFirst(2)), font: .system(size: 16, weight: .bold))
+                        .padding(.top, 4)
+                        .textSelection(.enabled)
+                } else if trimmed.hasPrefix("> ") {
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.indigo.opacity(0.55))
+                            .frame(width: 3)
+                        inlineMarkdownText(String(trimmed.dropFirst(2)))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2)
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        inlineMarkdownText(String(trimmed.dropFirst(2)))
+                            .textSelection(.enabled)
+                    }
+                    .padding(.leading, 4)
+                } else {
+                    inlineMarkdownText(line)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
+struct CodeBlockCard: View {
+    let language: String
+    let code: String
+
+    @StateObject private var copyState = CopyFeedbackTracker()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    copyState.trigger(code)
+                } label: {
+                    Label(copyState.copied ? "Copied" : "Copy", systemImage: copyState.copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(copyState.copied ? Color.green : Color.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.05))
+
+            Text(code)
+                .font(.system(size: 11.5, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(NSColor.textBackgroundColor).opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
         )
     }
 }

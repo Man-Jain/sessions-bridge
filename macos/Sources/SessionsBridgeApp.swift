@@ -21,6 +21,7 @@ struct SessionsBridgeApp: App {
             ContentView()
                 .frame(minWidth: 1020, minHeight: 640)
         }
+        .defaultSize(width: 1240, height: 800)
         .windowStyle(.automatic)
         .windowToolbarStyle(.unified(showsTitle: true))
     }

@@ -26,6 +26,7 @@ venv/
 macos/build/
 *.app/
 *.icns
+*.dmg
 
 # OS / Editor
 .DS_Store

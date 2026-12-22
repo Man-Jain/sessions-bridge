@@ -197,7 +197,7 @@ def parse_claude_session_file(
 
         text = (
             raw_text
-            if options.keep_boilerplate or role != "user"
+            if options.keep_boilerplate
             else strip_harness_boilerplate(raw_text, "claude")
         )
         if not text and not tools and not reasoning:

@@ -13,6 +13,7 @@ from ..model import (
     SourceFileInfo,
     derive_title,
     normalize_iso_timestamp,
+    strip_harness_boilerplate,
 )
 from .base import (
     HarnessAdapter,
@@ -87,19 +88,20 @@ class GeminiCliAdapter(HarnessAdapter):
                     model = str(m["model"])
                 content = m.get("content")
                 if isinstance(content, list):
-                    text = "\n".join(
+                    raw_text = "\n".join(
                         b.get("text", "") if isinstance(b, dict) else str(b)
                         for b in content
                     ).strip()
                 else:
-                    text = str(content or "").strip()
+                    raw_text = str(content or "").strip()
+                text = raw_text if options.keep_boilerplate else strip_harness_boilerplate(raw_text, "gemini-cli")
                 if not text:
                     continue
                 messages.append(
                     ChatMessage(
                         role=role,
                         text=text,
-                        raw_text=text,
+                        raw_text=raw_text,
                         timestamp=normalize_iso_timestamp(m.get("timestamp") or ""),
                         model=model,
                     )
@@ -255,13 +257,14 @@ class OpenCodeAdapter(HarnessAdapter):
                                 continue
                             if pdata.get("type") == "text" and pdata.get("text"):
                                 texts.append(str(pdata["text"]))
-                    body = "\n".join(texts).strip()
+                    raw_body = "\n".join(texts).strip()
+                    body = raw_body if options.keep_boilerplate else strip_harness_boilerplate(raw_body, "opencode")
                     if body:
                         messages.append(
                             ChatMessage(
                                 role=role,
                                 text=body,
-                                raw_text=body,
+                                raw_text=raw_body,
                                 timestamp=normalize_iso_timestamp(mtime),
                                 model=mdata.get("modelID"),
                             )

@@ -311,7 +311,7 @@ def parse_codex_files(
                         raw_text, images = _extract_content_blocks(payload.get("content"))
                         text = (
                             raw_text
-                            if keep_boilerplate or role != "user"
+                            if keep_boilerplate
                             else strip_harness_boilerplate(raw_text, "codex")
                         )
                         if not text and not images:

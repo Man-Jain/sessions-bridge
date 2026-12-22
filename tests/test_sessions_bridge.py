@@ -18,6 +18,7 @@ from sessions_bridge import (
     parse_exported_chat,
 )
 from sessions_bridge.cli import main as cli_main
+from sessions_bridge.model import strip_harness_boilerplate
 
 
 def _sample_session(source_harness: str = "codex", sid: str = "sess-12345678") -> Session:
@@ -248,6 +249,73 @@ class SessionsBridgeTests(unittest.TestCase):
                 self.assertEqual(len(t3_loaded), 1)
                 self.assertEqual(t3_loaded[0].source_harness, "t3")
                 self.assertEqual(t3_loaded[0].messages[0].text, "Fix the deploy script")
+
+    def test_strip_heartbeat_and_wrapper_tags_across_roles(self) -> None:
+        user_hb = (
+            "<heartbeat>\n"
+            "<automation_id>daily-check</automation_id>\n"
+            "<current_time_iso>2026-11-20T01:32:26.220Z</current_time_iso>\n"
+            "<instructions>\nCheck logs for errors.\n</instructions>\n"
+            "</heartbeat>\n"
+            "<external_codex_apps_open_page>foo</external_codex_apps_open_page>\n"
+            "<in-app-browser-context>bar</in-app-browser-context>"
+        )
+        self.assertEqual(strip_harness_boilerplate(user_hb, "codex"), "Check logs for errors.")
+
+        assistant_hb = (
+            "<heartbeat>\n"
+            "<automation_id>daily-check</automation_id>\n"
+            "<decision>NOTIFY</decision>\n"
+            "<message>All services healthy.</message>\n"
+            "</heartbeat>\n"
+            "<response-annotations>meta</response-annotations>\n"
+            "<assistant_citations>cite</assistant_citations>\n"
+            "<t3_context>ctx</t3_context>"
+        )
+        self.assertEqual(strip_harness_boilerplate(assistant_hb, "codex"), "All services healthy.")
+
+        silent_hb = "<heartbeat><automation_id>a</automation_id><decision>NO_OP</decision></heartbeat>"
+        self.assertEqual(strip_harness_boilerplate(silent_hb, "codex"), "[Heartbeat: NO_OP]")
+
+        reply_wrapped = "<send_user_message_question_reply>Yes, run it.</send_user_message_question_reply>"
+        self.assertEqual(strip_harness_boilerplate(reply_wrapped, "codex"), "Yes, run it.")
+
+        # Verify CodexAdapter strips assistant & user tags when loading
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sfile = root / "sessions" / "2026" / "11" / "20" / "rollout-hb.jsonl"
+            sfile.parent.mkdir(parents=True)
+            rows = [
+                {
+                    "timestamp": "2026-11-20T01:32:26.000Z",
+                    "type": "session_meta",
+                    "payload": {"id": "hb-0001", "timestamp": "2026-11-20T01:32:26.000Z", "cwd": "/tmp"},
+                },
+                {
+                    "timestamp": "2026-11-20T01:32:26.256Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": user_hb}],
+                    },
+                },
+                {
+                    "timestamp": "2026-11-20T01:33:47.504Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": assistant_hb}],
+                    },
+                },
+            ]
+            sfile.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            codex = get_adapter("codex")
+            loaded = codex.load_sessions(LoadOptions(source=root / "sessions"))
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].messages[0].text, "Check logs for errors.")
+            self.assertEqual(loaded[0].messages[1].text, "All services healthy.")
 
 
 if __name__ == "__main__":
