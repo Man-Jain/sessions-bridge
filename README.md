@@ -37,6 +37,22 @@ pip install -e .
 sessions-bridge harnesses
 ```
 
+## macOS App (`SessionsBridge.app`)
+
+Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple Command Line Tools / `swiftc` and `iconutil`):
+
+```bash
+./macos/build_app.sh
+open macos/build/SessionsBridge.app
+# Optional: install into Applications
+cp -R macos/build/SessionsBridge.app /Applications/
+```
+
+The built `.app` bundles `sessions_bridge` inside `Contents/Resources` so it runs standalone and provides:
+- Rounded translucent sidebar listing all detected harnesses (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Pi`, `Cursor`, `Gemini CLI`, `OpenCode`) + external exported folders.
+- Multi-select session feed with instant search, limit controls, and workspace/model badges.
+- Native transcript inspector with collapsible tool-call and reasoning cards, one-click Copy Markdown, Export sheet, and Cross-Harness Migrate sheet with Dry Run previews.
+
 ## Quick Start
 
 ### 1. Detect installed harnesses

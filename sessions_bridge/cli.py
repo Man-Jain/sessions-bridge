@@ -8,7 +8,7 @@ from typing import Optional
 
 from .adapters import detect_all_harnesses, get_adapter, list_adapters
 from .adapters.base import ImportOptions, LoadOptions, filter_sessions
-from .exporters import export_sessions, parse_exported_chat
+from .exporters import export_sessions, parse_exported_chat, render_json, render_markdown
 from .model import Session
 
 
@@ -28,9 +28,11 @@ def _resolve_from_harnesses(spec: str) -> list[str]:
 
 def _load_sessions_from_args(args: argparse.Namespace, *, default_from: str = "all") -> list[Session]:
     from_exports: Optional[str] = getattr(args, "from_exports", None)
+    raw_ids = getattr(args, "session_ids", None) or []
     load_opts = LoadOptions(
         source=Path(args.source).expanduser() if getattr(args, "source", None) else None,
         session_filter=getattr(args, "session", None),
+        session_ids=set(raw_ids) if raw_ids else None,
         cwd_filter=getattr(args, "cwd", None),
         since_filter=getattr(args, "since", None),
         limit=getattr(args, "limit", None),
@@ -104,6 +106,13 @@ def _add_source_filter_args(
             help="Load sessions from previously exported .md / .txt / .json file or directory",
         )
     p.add_argument("--session", default=None, help="Filter by session ID or title substring")
+    p.add_argument(
+        "--session-id",
+        dest="session_ids",
+        action="append",
+        default=None,
+        help="Filter by exact session ID (repeatable)",
+    )
     p.add_argument("--cwd", default=None, help="Filter by workspace cwd substring")
     p.add_argument("--since", default=None, help="Only sessions updated at/after ISO prefix (e.g. 2026-11-01)")
     p.add_argument("--limit", type=int, default=None, help="Maximum number of sessions (newest first)")
@@ -163,6 +172,32 @@ def _run_import(args: argparse.Namespace, target_harness: str, default_from: str
     counts: dict[str, int] = {}
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "summary": counts,
+                    "results": [
+                        {
+                            "target_harness": r.target_harness,
+                            "source_harness": r.source_harness,
+                            "session_id": r.session_id,
+                            "target_id": r.target_id,
+                            "title": r.title,
+                            "status": r.status,
+                            "message_count": r.message_count,
+                            "detail": r.detail,
+                            "error": r.error,
+                        }
+                        for r in results
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    for r in results:
         detail = r.error or r.detail or r.target_id
         print(
             f"[{r.status}:{r.source_harness}->{r.target_harness}] "
@@ -189,6 +224,10 @@ def build_parser(*, default_from: str = "all") -> argparse.ArgumentParser:
     _add_source_filter_args(p_list, default_from=default_from, allow_exports=True)
     p_list.add_argument("--json", action="store_true", help="Print JSON output")
 
+    p_show = sub.add_parser("show", aliases=["inspect"], help="Inspect full messages of matching session(s)")
+    _add_source_filter_args(p_show, default_from=default_from, allow_exports=True)
+    p_show.add_argument("--json", action="store_true", help="Print JSON output")
+
     p_exp = sub.add_parser("export", help="Export sessions to Markdown / Plaintext / JSON")
     _add_source_filter_args(p_exp, default_from=default_from, allow_exports=True)
     p_exp.add_argument(
@@ -205,18 +244,22 @@ def build_parser(*, default_from: str = "all") -> argparse.ArgumentParser:
         help="Export format (default: both)",
     )
     p_exp.add_argument("--no-index", action="store_true", help="Do not write INDEX.md / manifest.json")
+    p_exp.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_imp = sub.add_parser("import", aliases=["migrate"], help="Import sessions from any harness or exports into any target harness")
     _add_source_filter_args(p_imp, default_from=default_from, allow_exports=True)
     _add_import_target_args(p_imp, require_to=True)
+    p_imp.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_t3 = sub.add_parser("import-t3", help="Shortcut for `import --to t3`")
     _add_source_filter_args(p_t3, default_from=default_from, allow_exports=True)
     _add_import_target_args(p_t3, require_to=False)
+    p_t3.add_argument("--json", action="store_true", help="Print JSON output")
 
     p_agy = sub.add_parser("import-agy", help="Shortcut for `import --to antigravity`")
     _add_source_filter_args(p_agy, default_from=default_from, allow_exports=True)
     _add_import_target_args(p_agy, require_to=False)
+    p_agy.add_argument("--json", action="store_true", help="Print JSON output")
 
     return parser
 
@@ -284,6 +327,16 @@ def main(argv: Optional[list[str]] = None, *, default_from: str = "all") -> int:
                 )
         return 0
 
+    if args.command in ("show", "inspect"):
+        sessions = _load_sessions_from_args(args, default_from=default_from)
+        if args.json:
+            payload = [json.loads(render_json(s)) for s in sessions]
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            for s in sessions:
+                print(render_markdown(s))
+        return 0
+
     if args.command == "export":
         sessions = _load_sessions_from_args(args, default_from=default_from)
         out_dir = Path(args.output_dir).expanduser()
@@ -293,7 +346,20 @@ def main(argv: Optional[list[str]] = None, *, default_from: str = "all") -> int:
             fmt=args.format,
             write_index=not args.no_index,
         )
-        print(f"Exported {len(exported)} session(s) to {out_dir}")
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "output_dir": str(out_dir),
+                        "count": len(exported),
+                        "exported": exported,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"Exported {len(exported)} session(s) to {out_dir}")
         return 0
 
     if args.command in ("import", "migrate"):

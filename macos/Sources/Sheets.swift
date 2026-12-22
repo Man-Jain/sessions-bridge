@@ -1,0 +1,372 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class ExportSheetState: ObservableObject {
+    @Published var format: String = "both"
+    @Published var outputDir: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Documents/ExportedSessions")
+    @Published var includeTools: Bool = false
+    @Published var includeReasoning: Bool = false
+    @Published var includeDeveloper: Bool = false
+    @Published var isRunning: Bool = false
+    @Published var exportResult: ExportResponse?
+    @Published var errorMsg: String?
+}
+
+struct ExportSheet: View {
+    @ObservedObject var vm: BridgeViewModel
+    let onClose: () -> Void
+
+    @StateObject private var state = ExportSheetState()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Export Sessions")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("\(vm.targetSessionsCount) session(s) selected")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") { onClose() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("FORMAT")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Picker("Format", selection: $state.format) {
+                    Text("Markdown + Plaintext").tag("both")
+                    Text("Markdown (.md)").tag("md")
+                    Text("Plaintext (.txt)").tag("txt")
+                    Text("JSON (.json)").tag("json")
+                    Text("All Formats").tag("all")
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("DESTINATION FOLDER")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Text(state.outputDir.path)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.canCreateDirectories = true
+                        if panel.runModal() == .OK, let url = panel.url {
+                            state.outputDir = url
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
+
+            HStack(spacing: 16) {
+                Toggle("Include Tool Calls", isOn: $state.includeTools)
+                Toggle("Include Reasoning", isOn: $state.includeReasoning)
+                Toggle("Include System", isOn: $state.includeDeveloper)
+            }
+            .font(.system(size: 12))
+
+            if let res = state.exportResult {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("Exported \(res.count) session(s) to \(res.output_dir)")
+                        .font(.system(size: 12))
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: res.output_dir)
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.green.opacity(0.12)))
+            }
+
+            if let errorMsg = state.errorMsg {
+                Text(errorMsg)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    Task { await runExport() }
+                } label: {
+                    if state.isRunning {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("Export Now")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.isRunning || vm.targetSessionIDsForAction.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+
+    private func runExport() async {
+        state.isRunning = true
+        state.errorMsg = nil
+        defer { state.isRunning = false }
+        do {
+            state.exportResult = try await BridgeRunner.shared.exportSessions(
+                selection: vm.selection,
+                sessionIds: vm.targetSessionIDsForAction,
+                outputDir: state.outputDir,
+                format: state.format,
+                includeTools: state.includeTools,
+                includeReasoning: state.includeReasoning,
+                includeDeveloper: state.includeDeveloper
+            )
+        } catch {
+            state.errorMsg = error.localizedDescription
+        }
+    }
+}
+
+@MainActor
+final class MigrateSheetState: ObservableObject {
+    @Published var targetHarness: String = "t3"
+    @Published var dryRun: Bool = true
+    @Published var overwrite: Bool = false
+    @Published var maxMessages: Int = 200
+    @Published var includeTools: Bool = false
+    @Published var includeReasoning: Bool = false
+    @Published var agyMode: String = "bundle"
+    @Published var targetPathOverride: String = ""
+
+    @Published var isRunning: Bool = false
+    @Published var importResponse: ImportResponse?
+    @Published var errorMsg: String?
+}
+
+struct MigrateSheet: View {
+    @ObservedObject var vm: BridgeViewModel
+    let onClose: () -> Void
+
+    @StateObject private var state = MigrateSheetState()
+
+    private let writableHarnesses: [(id: String, name: String, icon: String)] = [
+        ("t3", "T3 Code", "square.stack.3d.up"),
+        ("claude", "Claude Code", "sparkles"),
+        ("codex", "Codex", "terminal"),
+        ("antigravity", "Antigravity", "atom"),
+        ("pi", "Pi", "cpu"),
+        ("cursor", "Cursor", "cursorarrow.rays"),
+        ("gemini-cli", "Gemini CLI", "wand.and.stars"),
+        ("opencode", "OpenCode", "chevron.left.forwardslash.chevron.right"),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Migrate / Import Sessions")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("Import \(vm.targetSessionsCount) selected session(s) into another harness")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Close") { onClose() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("TARGET HARNESS")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], spacing: 8) {
+                    ForEach(writableHarnesses, id: \.id) { item in
+                        let selected = state.targetHarness == item.id
+                        let color = HarnessInfo.accentColor(for: item.id)
+                        Button {
+                            state.targetHarness = item.id
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: item.icon)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(selected ? .white : color)
+                                Text(item.name)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .primary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(selected ? color : Color.primary.opacity(0.045))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(selected ? color : Color.primary.opacity(0.08), lineWidth: 0.75)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 18) {
+                    Toggle("Dry Run (Preview Only)", isOn: $state.dryRun)
+                    Toggle("Overwrite Existing", isOn: $state.overwrite)
+                    Spacer()
+                }
+                .font(.system(size: 12))
+
+                HStack(spacing: 18) {
+                    Toggle("Include Tools", isOn: $state.includeTools)
+                    Toggle("Include Reasoning", isOn: $state.includeReasoning)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Text("Max Msgs:")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        TextField("200", value: $state.maxMessages, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 64)
+                    }
+                }
+                .font(.system(size: 12))
+
+                if state.targetHarness == "antigravity" {
+                    HStack {
+                        Text("Antigravity Mode:")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Picker("Mode", selection: $state.agyMode) {
+                            Text("Bundle (Markdown)").tag("bundle")
+                            Text("API (Live)").tag("api")
+                            Text("CLI (agy -p)").tag("cli")
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                }
+
+                TextField("Optional target path / SQLite DB override", text: $state.targetPathOverride)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5))
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
+
+            if let errorMsg = state.errorMsg {
+                Text(errorMsg)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+            }
+
+            if let resp = state.importResponse {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Results (\(resp.results.count))")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(resp.results) { r in
+                                HStack {
+                                    Text(r.status.uppercased())
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule(style: .continuous).fill(statusColor(r.status).opacity(0.18)))
+                                        .foregroundStyle(statusColor(r.status))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(r.title)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .lineLimit(1)
+                                        Text(r.error ?? r.detail)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text("\(r.message_count) msgs")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(7)
+                                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 150)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    Task { await runMigrate() }
+                } label: {
+                    if state.isRunning {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(state.dryRun ? "Run Dry Run" : "Import Now")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.isRunning || vm.targetSessionIDsForAction.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
+    private func statusColor(_ status: String) -> Color {
+        switch status {
+        case "imported", "overwritten", "bundled": return .green
+        case "dry_run": return .indigo
+        case "skipped_existing": return .orange
+        default: return .red
+        }
+    }
+
+    private func runMigrate() async {
+        state.isRunning = true
+        state.errorMsg = nil
+        defer { state.isRunning = false }
+        do {
+            state.importResponse = try await BridgeRunner.shared.importSessions(
+                selection: vm.selection,
+                sessionIds: vm.targetSessionIDsForAction,
+                toHarness: state.targetHarness,
+                dryRun: state.dryRun,
+                overwrite: state.overwrite,
+                maxMessages: state.maxMessages,
+                includeTools: state.includeTools,
+                includeReasoning: state.includeReasoning,
+                agyMode: state.agyMode,
+                targetPath: state.targetPathOverride
+            )
+            if !state.dryRun {
+                await vm.loadHarnesses()
+            }
+        } catch {
+            state.errorMsg = error.localizedDescription
+        }
+    }
+}

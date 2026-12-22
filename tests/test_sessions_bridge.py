@@ -145,6 +145,9 @@ class SessionsBridgeTests(unittest.TestCase):
             # 7. CLI --from-exports on multi-format dir deduplicates to 1 session
             rc = cli_main(["import", "--from-exports", str(exp_dir), "--to", "claude", "--target", str(root / "cl2"), "--dry-run"])
             self.assertEqual(rc, 0)
+            # 8. CLI show --json + --session-id exact filter
+            rc_show = cli_main(["show", "--from", "pi", "--source", str(pi_dir), "--session-id", loaded_pi[0].session_id, "--json"])
+            self.assertEqual(rc_show, 0)
             loaded_cl2_dry = get_adapter("claude").import_sessions(
                 [parse_exported_chat(exp_dir / Path(exported[0]["files"][0]).name)],
                 ImportOptions(target=root / "cl2"),

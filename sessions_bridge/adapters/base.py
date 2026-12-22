@@ -13,6 +13,7 @@ from ..model import Session
 class LoadOptions:
     source: Optional[Path] = None
     session_filter: Optional[str] = None
+    session_ids: Optional[set[str]] = None
     cwd_filter: Optional[str] = None
     since_filter: Optional[str] = None
     limit: Optional[int] = None
@@ -121,6 +122,9 @@ def deterministic_uuid(namespace: str, raw_id: str) -> str:
 
 def filter_sessions(sessions: list[Session], options: LoadOptions) -> list[Session]:
     out = sessions
+    if options.session_ids:
+        wanted = options.session_ids
+        out = [s for s in out if s.session_id in wanted]
     if options.session_filter:
         sf = options.session_filter.lower()
         out = [s for s in out if sf in s.session_id.lower() or sf in s.title.lower()]

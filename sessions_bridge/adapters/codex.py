@@ -460,6 +460,12 @@ class CodexAdapter(HarnessAdapter):
         if not files:
             return []
 
+        if options.session_ids:
+            wanted = options.session_ids
+            matched = [f for f in files if _guess_session_id_from_filename(f) in wanted or any(sid in f.name for sid in wanted)]
+            if matched:
+                files = matched
+
         if options.session_filter:
             sf = options.session_filter
             matched = [f for f in files if sf in f.name]
@@ -472,6 +478,7 @@ class CodexAdapter(HarnessAdapter):
             and not options.cwd_filter
             and not options.since_filter
             and not options.session_filter
+            and not options.session_ids
         ):
             by_sid: dict[str, list[Path]] = {}
             for f in files:
