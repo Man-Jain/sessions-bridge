@@ -69,10 +69,10 @@ final class BridgeRunner {
             let process = Process()
             if pythonPath == "/usr/bin/env" {
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                process.arguments = ["python3", scriptURL.path] + arguments
+                process.arguments = ["python3", "-B", scriptURL.path] + arguments
             } else {
                 process.executableURL = URL(fileURLWithPath: pythonPath)
-                process.arguments = [scriptURL.path] + arguments
+                process.arguments = ["-B", scriptURL.path] + arguments
             }
             process.currentDirectoryURL = workingDir
 
@@ -80,6 +80,7 @@ final class BridgeRunner {
             let extraPaths = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin:\(FileManager.default.homeDirectoryForCurrentUser.path)/.t3/bin"
             env["PATH"] = extraPaths + (env["PATH"].map { ":\($0)" } ?? "")
             env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             process.environment = env
 
             let stdoutPipe = Pipe()

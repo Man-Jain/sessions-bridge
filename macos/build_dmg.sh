@@ -10,15 +10,20 @@ ARCH="$(uname -m)"
 DMG_NAME="SessionsBridge-v${VERSION}-${ARCH}.dmg"
 DMG_PATH="$BUILD_DIR/$DMG_NAME"
 STAGING_DIR="$BUILD_DIR/dmg-staging"
+VERIFY_MNT="$BUILD_DIR/dmg-verify-mnt"
 
-if [[ ! -d "$APP_BUNDLE" ]]; then
-  bash "$SCRIPT_DIR/build_app.sh"
-fi
+# Always build a clean, freshly signed .app bundle before packaging
+bash "$SCRIPT_DIR/build_app.sh"
 
-rm -rf "$STAGING_DIR" "$DMG_PATH"
-mkdir -p "$STAGING_DIR"
+find "$APP_BUNDLE/Contents/Resources" -name "__pycache__" -type d -exec rm -rf {} +
+xattr -cr "$APP_BUNDLE"
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
-cp -R "$APP_BUNDLE" "$STAGING_DIR/$APP_NAME.app"
+rm -rf "$STAGING_DIR" "$DMG_PATH" "$VERIFY_MNT"
+mkdir -p "$STAGING_DIR" "$VERIFY_MNT"
+
+ditto "$APP_BUNDLE" "$STAGING_DIR/$APP_NAME.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 hdiutil create \
@@ -28,5 +33,9 @@ hdiutil create \
   -format UDZO \
   "$DMG_PATH"
 
-rm -rf "$STAGING_DIR"
-echo "Created DMG: $DMG_PATH"
+hdiutil attach -nobrowse -readonly -mountpoint "$VERIFY_MNT" "$DMG_PATH" >/dev/null
+codesign --verify --deep --strict --verbose=2 "$VERIFY_MNT/$APP_NAME.app"
+hdiutil detach "$VERIFY_MNT" >/dev/null || diskutil eject "$VERIFY_MNT" >/dev/null || true
+
+rm -rf "$STAGING_DIR" "$VERIFY_MNT"
+echo "Created & verified DMG: $DMG_PATH"

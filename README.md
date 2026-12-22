@@ -44,9 +44,16 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ```bash
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
-# Optional: install into Applications
-cp -R macos/build/SessionsBridge.app /Applications/
+# Optional: package a drag-and-drop DMG or install into Applications
+./macos/build_dmg.sh 0.1.0
+ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
+
+> **Note for Release DMG downloads:** Prebuilt `.dmg` releases are ad-hoc signed (not notarized with an Apple Developer ID). If macOS Gatekeeper warns when opening an app downloaded by a browser, drag `SessionsBridge.app` into `/Applications` and clear the download quarantine attribute:
+>
+> ```bash
+> xattr -cr /Applications/SessionsBridge.app
+> ```
 
 The built `.app` bundles `sessions_bridge` inside `Contents/Resources` so it runs standalone and provides:
 - Rounded translucent sidebar listing all detected harnesses (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Pi`, `Cursor`, `Gemini CLI`, `OpenCode`) + external exported folders.
