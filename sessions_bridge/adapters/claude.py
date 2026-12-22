@@ -1,0 +1,477 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from ..model import (
+    ChatMessage,
+    Session,
+    SourceFileInfo,
+    ToolEvent,
+    derive_title,
+    normalize_iso_timestamp,
+    strip_harness_boilerplate,
+)
+from .base import (
+    HarnessAdapter,
+    HarnessStatus,
+    ImportOptions,
+    ImportResult,
+    LoadOptions,
+    deterministic_uuid,
+    filter_sessions,
+    find_binary,
+    trim_messages,
+)
+
+
+DEFAULT_CLAUDE_DIR = Path.home() / ".claude"
+DEFAULT_CLAUDE_PROJECTS_DIR = DEFAULT_CLAUDE_DIR / "projects"
+
+
+def encode_claude_project_slug(cwd: str) -> str:
+    norm = os.path.normpath(cwd) if cwd else str(Path.home())
+    # Claude Code replaces '/', '\', ':', and '.' or '_' depending on version; standard POSIX slug is leading '-' + '/' -> '-'
+    slug = norm.replace("\\", "/").replace("/", "-").replace("_", "-")
+    if not slug.startswith("-"):
+        slug = "-" + slug
+    return slug
+
+
+def decode_claude_project_slug(slug: str) -> str:
+    if slug.startswith("-"):
+        return "/" + slug[1:].replace("-", "/")
+    return slug
+
+
+def _extract_claude_content(
+    content: object,
+    *,
+    include_tools: bool,
+    include_reasoning: bool,
+) -> tuple[str, list[ToolEvent], list[str]]:
+    if isinstance(content, str):
+        return content, [], []
+    if not isinstance(content, list):
+        return "", [], []
+
+    texts: list[str] = []
+    tools: list[ToolEvent] = []
+    reasoning: list[str] = []
+
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            t = block.get("text")
+            if isinstance(t, str) and t:
+                texts.append(t)
+        elif btype == "thinking" and include_reasoning:
+            t = block.get("thinking") or block.get("text")
+            if isinstance(t, str) and t:
+                reasoning.append(t)
+        elif btype == "tool_use" and include_tools:
+            name = str(block.get("name") or "tool")
+            cid = str(block.get("id") or "")
+            inp = block.get("input")
+            body = inp if isinstance(inp, str) else json.dumps(inp or {}, ensure_ascii=False)
+            tools.append(ToolEvent(kind="call", name=name, call_id=cid, content=body))
+        elif btype == "tool_result" and include_tools:
+            cid = str(block.get("tool_use_id") or "")
+            raw_out = block.get("content")
+            if isinstance(raw_out, list):
+                body = "\n".join(
+                    b.get("text", "") for b in raw_out if isinstance(b, dict) and b.get("text")
+                )
+            elif isinstance(raw_out, str):
+                body = raw_out
+            else:
+                body = json.dumps(raw_out or "", ensure_ascii=False)
+            tools.append(ToolEvent(kind="output", name="tool_result", call_id=cid, content=body))
+
+    return "\n".join(texts).strip(), tools, reasoning
+
+
+def _load_sessions_index(project_dir: Path) -> dict[str, dict]:
+    idx_file = project_dir / "sessions-index.json"
+    if not idx_file.exists():
+        return {}
+    try:
+        data = json.loads(idx_file.read_text(encoding="utf-8", errors="replace"))
+        entries = data.get("entries") if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            return {}
+        return {
+            str(e["sessionId"]): e
+            for e in entries
+            if isinstance(e, dict) and e.get("sessionId")
+        }
+    except Exception:
+        return {}
+
+
+def parse_claude_session_file(
+    path: Path,
+    *,
+    options: LoadOptions,
+    index_entry: Optional[dict] = None,
+) -> Optional[Session]:
+    records: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+
+    if not records:
+        return None
+
+    session_id = path.stem
+    cwd = ""
+    model: Optional[str] = None
+    cli_version: Optional[str] = None
+    created_at = ""
+    updated_at = ""
+    summary_title = ""
+    messages: list[ChatMessage] = []
+    pending_tool_results: list[ToolEvent] = []
+
+    for rec in records:
+        rtype = rec.get("type")
+        if rtype == "summary" and rec.get("summary"):
+            summary_title = str(rec["summary"])
+            continue
+        if rec.get("isSidechain") and not options.include_subagents:
+            continue
+        if rec.get("isMeta") and not options.include_developer:
+            continue
+
+        if rec.get("sessionId"):
+            session_id = str(rec["sessionId"])
+        if rec.get("cwd") and not cwd:
+            cwd = str(rec["cwd"])
+        if rec.get("version") and not cli_version:
+            cli_version = str(rec["version"])
+
+        ts = normalize_iso_timestamp(rec.get("timestamp") or "")
+        if ts:
+            if not created_at or ts < created_at:
+                created_at = ts
+            if not updated_at or ts > updated_at:
+                updated_at = ts
+
+        if rtype not in ("user", "assistant", "system"):
+            continue
+        if rtype == "system" and not options.include_developer:
+            continue
+
+        msg_obj = rec.get("message")
+        if not isinstance(msg_obj, dict):
+            continue
+        role = str(msg_obj.get("role") or rtype)
+        msg_model = msg_obj.get("model")
+        if isinstance(msg_model, str) and msg_model:
+            model = msg_model
+
+        raw_text, tools, reasoning = _extract_claude_content(
+            msg_obj.get("content"),
+            include_tools=options.include_tools,
+            include_reasoning=options.include_reasoning,
+        )
+        for t in tools:
+            if not t.timestamp:
+                t.timestamp = ts
+
+        # In Claude Code, tool_result arrives as a role="user" message containing only tool_result blocks
+        if role == "user" and not raw_text and tools:
+            pending_tool_results.extend(tools)
+            continue
+
+        text = (
+            raw_text
+            if options.keep_boilerplate or role != "user"
+            else strip_harness_boilerplate(raw_text, "claude")
+        )
+        if not text and not tools and not reasoning:
+            continue
+
+        if role == "assistant" and pending_tool_results:
+            tools = pending_tool_results + tools
+            pending_tool_results = []
+
+        messages.append(
+            ChatMessage(
+                role=role,
+                text=text,
+                raw_text=raw_text,
+                timestamp=ts,
+                model=msg_model if isinstance(msg_model, str) else model,
+                tools=tools,
+                reasoning=reasoning,
+            )
+        )
+
+    if pending_tool_results and options.include_tools:
+        messages.append(
+            ChatMessage(
+                role="assistant",
+                text="(tool results)",
+                timestamp=updated_at or created_at,
+                model=model,
+                tools=pending_tool_results,
+            )
+        )
+
+    if not messages:
+        return None
+
+    if not cwd and index_entry and index_entry.get("projectPath"):
+        cwd = str(index_entry["projectPath"])
+    if not cwd and path.parent.parent.name == "projects":
+        cwd = decode_claude_project_slug(path.parent.name)
+
+    st = path.stat()
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    created_at = created_at or normalize_iso_timestamp(st.st_ctime) or now_iso
+    updated_at = updated_at or normalize_iso_timestamp(st.st_mtime) or created_at
+
+    title = (
+        (index_entry or {}).get("summary")
+        or (index_entry or {}).get("firstPrompt")
+        or summary_title
+        or derive_title(messages, f"Claude session {session_id[:8]}")
+    )
+    title = re.sub(r"\s+", " ", str(title)).strip()
+    if len(title) > 80:
+        title = title[:80] + "..."
+
+    return Session(
+        session_id=session_id,
+        source_harness="claude",
+        title=title,
+        created_at=created_at,
+        updated_at=updated_at,
+        cwd=cwd,
+        model=model,
+        model_provider="anthropic",
+        cli_version=cli_version,
+        source_files=[
+            SourceFileInfo(
+                file_path=str(path),
+                size=st.st_size,
+                mtime_ms=int(st.st_mtime * 1000),
+            )
+        ],
+        messages=messages,
+    )
+
+
+class ClaudeAdapter(HarnessAdapter):
+    name = "claude"
+    aliases = ("claude-code", "claudecode")
+    display_name = "Claude Code (~/.claude)"
+    can_read = True
+    can_write = True
+
+    def _discover_files(self, source: Path) -> list[Path]:
+        if source.is_file():
+            return [source]
+        if not source.exists():
+            return []
+        files: list[Path] = []
+        for p in source.rglob("*.jsonl"):
+            if p.name.startswith("agent-"):
+                continue
+            files.append(p)
+        files.sort()
+        return files
+
+    def detect(self) -> HarnessStatus:
+        claude_dir = DEFAULT_CLAUDE_DIR
+        projects_dir = DEFAULT_CLAUDE_PROJECTS_DIR
+        binary = find_binary("claude")
+        files = self._discover_files(projects_dir)
+        installed = claude_dir.exists() or binary is not None
+        locs = [str(p) for p in (claude_dir, projects_dir) if p.exists()]
+        return HarnessStatus(
+            name=self.name,
+            display_name=self.display_name,
+            installed=installed,
+            can_read=True,
+            can_write=True,
+            session_count=len(files),
+            locations=locs,
+            binary=binary,
+        )
+
+    def load_sessions(self, options: LoadOptions) -> list[Session]:
+        source = options.source or DEFAULT_CLAUDE_PROJECTS_DIR
+        files = self._discover_files(source)
+        if not files:
+            return []
+
+        index_cache: dict[Path, dict[str, dict]] = {}
+        sessions: list[Session] = []
+        for f in files:
+            idx_map = index_cache.setdefault(f.parent, _load_sessions_index(f.parent))
+            sess = parse_claude_session_file(f, options=options, index_entry=idx_map.get(f.stem))
+            if sess:
+                sessions.append(sess)
+        return filter_sessions(sessions, options)
+
+    def import_sessions(self, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:
+        claude_home = options.target or DEFAULT_CLAUDE_DIR
+        projects_dir = claude_home / "projects"
+        results: list[ImportResult] = []
+
+        for s in sessions:
+            target_sid = deterministic_uuid(f"claude:{s.source_harness}", s.session_id)
+            kept, _ = trim_messages(s.messages, options.max_messages)
+            if not kept:
+                continue
+
+            cwd = s.cwd or str(Path.home())
+            slug = encode_claude_project_slug(cwd)
+            proj_dir = projects_dir / slug
+            out_file = proj_dir / f"{target_sid}.jsonl"
+
+            exists = out_file.exists()
+            if exists and not options.overwrite:
+                results.append(
+                    ImportResult(
+                        target_harness=self.name,
+                        source_harness=s.source_harness,
+                        session_id=s.session_id,
+                        target_id=target_sid,
+                        title=s.title,
+                        status="skipped_existing",
+                        message_count=len(kept),
+                        detail=str(out_file),
+                    )
+                )
+                continue
+
+            if options.dry_run:
+                results.append(
+                    ImportResult(
+                        target_harness=self.name,
+                        source_harness=s.source_harness,
+                        session_id=s.session_id,
+                        target_id=target_sid,
+                        title=s.title,
+                        status="dry_run",
+                        message_count=len(kept),
+                        detail=str(out_file),
+                    )
+                )
+                continue
+
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            created_at = normalize_iso_timestamp(s.created_at) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            updated_at = normalize_iso_timestamp(s.updated_at) or created_at
+            model_name = options.model or s.model or "claude-sonnet-4-5"
+
+            parent_uuid: Optional[str] = None
+            lines: list[str] = []
+            first_prompt = ""
+
+            for idx, msg in enumerate(kept):
+                msg_uuid = str(uuid.uuid5(uuid.UUID(target_sid), f"msg:{idx}"))
+                msg_ts = normalize_iso_timestamp(msg.timestamp) or updated_at
+                if msg.role == "user" and not first_prompt:
+                    first_prompt = msg.text
+
+                if msg.role == "user":
+                    message_payload = {"role": "user", "content": msg.text}
+                else:
+                    blocks: list[dict] = []
+                    for r in msg.reasoning:
+                        blocks.append({"type": "thinking", "thinking": r})
+                    for t in msg.tools:
+                        if t.kind == "call":
+                            try:
+                                parsed_in = json.loads(t.content) if t.content.startswith("{") else {"input": t.content}
+                            except Exception:
+                                parsed_in = {"input": t.content}
+                            blocks.append(
+                                {
+                                    "type": "tool_use",
+                                    "id": t.call_id or f"toolu_{idx}",
+                                    "name": t.name,
+                                    "input": parsed_in,
+                                }
+                            )
+                    blocks.append({"type": "text", "text": msg.text})
+                    message_payload = {
+                        "role": "assistant",
+                        "model": msg.model or model_name,
+                        "content": blocks,
+                    }
+
+                rec = {
+                    "parentUuid": parent_uuid,
+                    "isSidechain": False,
+                    "userType": "external",
+                    "cwd": cwd,
+                    "sessionId": target_sid,
+                    "version": "2.1.0",
+                    "type": "user" if msg.role == "user" else "assistant",
+                    "message": message_payload,
+                    "uuid": msg_uuid,
+                    "timestamp": msg_ts,
+                }
+                lines.append(json.dumps(rec, ensure_ascii=False))
+                parent_uuid = msg_uuid
+
+            out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            # Update sessions-index.json
+            idx_path = proj_dir / "sessions-index.json"
+            idx_data: dict = {"version": 1, "entries": []}
+            if idx_path.exists():
+                try:
+                    loaded = json.loads(idx_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
+                        idx_data = loaded
+                except Exception:
+                    pass
+            entries = [e for e in idx_data["entries"] if e.get("sessionId") != target_sid]
+            entries.append(
+                {
+                    "sessionId": target_sid,
+                    "fullPath": str(out_file),
+                    "fileMtime": int(out_file.stat().st_mtime * 1000),
+                    "firstPrompt": first_prompt[:200] or s.title,
+                    "summary": s.title,
+                    "messageCount": len(kept),
+                    "created": created_at,
+                    "modified": updated_at,
+                    "projectPath": cwd,
+                    "isSidechain": False,
+                }
+            )
+            idx_data["entries"] = entries
+            idx_path.write_text(json.dumps(idx_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            results.append(
+                ImportResult(
+                    target_harness=self.name,
+                    source_harness=s.source_harness,
+                    session_id=s.session_id,
+                    target_id=target_sid,
+                    title=s.title,
+                    status="overwritten" if exists else "imported",
+                    message_count=len(kept),
+                    detail=str(out_file),
+                )
+            )
+
+        return results

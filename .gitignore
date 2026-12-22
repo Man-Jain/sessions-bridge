@@ -1,0 +1,30 @@
+# Exported session data & local artifacts (never commit chat exports)
+exported_chats/
+exported_codex_chats/
+exported_sessions/
+*.jsonl
+*.jsonl.zst
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.bak*
+*.pb
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+.env
+.env.*

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sessions-bridge"
+version = "0.1.0"
+description = "Zero-dependency CLI to export and cross-import AI coding agent sessions across Codex, Claude Code, Antigravity, T3 Code, Pi, Cursor, Gemini CLI, and OpenCode."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+[project.scripts]
+sessions-bridge = "sessions_bridge.cli:main"
+codex-bridge = "sessions_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sessions_bridge*", "codex_bridge*"]

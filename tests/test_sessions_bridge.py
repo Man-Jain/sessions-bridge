@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from sessions_bridge import (
+    ChatMessage,
+    ImportOptions,
+    LoadOptions,
+    Session,
+    ToolEvent,
+    detect_all_harnesses,
+    export_sessions,
+    get_adapter,
+    parse_exported_chat,
+)
+from sessions_bridge.cli import main as cli_main
+
+
+def _sample_session(source_harness: str = "codex", sid: str = "sess-12345678") -> Session:
+    return Session(
+        session_id=sid,
+        source_harness=source_harness,
+        title="Cross-harness migration test",
+        created_at="2026-12-20T10:00:00Z",
+        updated_at="2026-12-20T10:05:00Z",
+        cwd="/tmp/demo-workspace",
+        model="gpt-5.4",
+        model_provider="openai",
+        messages=[
+            ChatMessage(
+                role="user",
+                text="How do I migrate sessions across harnesses?",
+                raw_text="How do I migrate sessions across harnesses?",
+                timestamp="2026-12-20T10:00:00Z",
+            ),
+            ChatMessage(
+                role="assistant",
+                text="Use sessions_bridge.py import --from codex --to claude.",
+                raw_text="Use sessions_bridge.py import --from codex --to claude.",
+                timestamp="2026-12-20T10:00:05Z",
+                model="gpt-5.4",
+                reasoning=["Checked adapters."],
+                tools=[
+                    ToolEvent(
+                        kind="call",
+                        name="run_command",
+                        call_id="call_abc",
+                        content='{"cmd":"ls"}',
+                        timestamp="2026-12-20T10:00:02Z",
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+class SessionsBridgeTests(unittest.TestCase):
+    def test_detect_all_harnesses_returns_expected_names(self) -> None:
+        statuses = detect_all_harnesses()
+        names = {s.name for s in statuses}
+        for expected in ("codex", "claude", "antigravity", "t3", "pi", "cursor", "gemini-cli", "opencode"):
+            self.assertIn(expected, names)
+
+    def test_cross_harness_roundtrips_claude_pi_cursor_codex_gemini_opencode(self) -> None:
+        sample = _sample_session(source_harness="antigravity", sid="ag-9999")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Import into Claude -> read back via ClaudeAdapter
+            claude_dir = root / "claude"
+            claude = get_adapter("claude")
+            res_c = claude.import_sessions([sample], ImportOptions(target=claude_dir))
+            self.assertEqual(res_c[0].status, "imported")
+            loaded_c = claude.load_sessions(LoadOptions(source=claude_dir / "projects", include_tools=True, include_reasoning=True))
+            self.assertEqual(len(loaded_c), 1)
+            self.assertEqual(loaded_c[0].source_harness, "claude")
+            self.assertEqual(len(loaded_c[0].messages), 2)
+            self.assertIn("How do I migrate", loaded_c[0].messages[0].text)
+            self.assertEqual(len(loaded_c[0].messages[1].tools), 1)
+            self.assertEqual(loaded_c[0].messages[1].reasoning, ["Checked adapters."])
+
+            # Skip on second run, overwrite on overwrite=True
+            self.assertEqual(claude.import_sessions([sample], ImportOptions(target=claude_dir))[0].status, "skipped_existing")
+            self.assertEqual(claude.import_sessions([sample], ImportOptions(target=claude_dir, overwrite=True))[0].status, "overwritten")
+
+            # 2. Import Claude session into Pi -> read back via PiAdapter
+            pi_dir = root / "pi_sessions"
+            pi = get_adapter("pi")
+            res_pi = pi.import_sessions(loaded_c, ImportOptions(target=pi_dir))
+            self.assertEqual(res_pi[0].status, "imported")
+            loaded_pi = pi.load_sessions(LoadOptions(source=pi_dir, include_tools=True, include_reasoning=True))
+            self.assertEqual(len(loaded_pi), 1)
+            self.assertEqual(loaded_pi[0].source_harness, "pi")
+            self.assertEqual(len(loaded_pi[0].messages), 2)
+            self.assertEqual(loaded_pi[0].messages[1].tools[0].name, "run_command")
+
+            # 3. Import Pi session into Cursor -> read back via CursorAdapter
+            cursor_dir = root / "cursor_projects"
+            cursor = get_adapter("cursor")
+            res_cur = cursor.import_sessions(loaded_pi, ImportOptions(target=cursor_dir))
+            self.assertEqual(res_cur[0].status, "imported")
+            loaded_cur = cursor.load_sessions(LoadOptions(source=cursor_dir, include_tools=True))
+            self.assertEqual(len(loaded_cur), 1)
+            self.assertEqual(loaded_cur[0].source_harness, "cursor")
+            self.assertEqual(len(loaded_cur[0].messages), 2)
+            self.assertIn("How do I migrate", loaded_cur[0].messages[0].text)
+
+            # 4. Import Cursor session into Codex -> read back via CodexAdapter
+            codex_dir = root / "codex_home"
+            codex = get_adapter("codex")
+            res_cdx = codex.import_sessions(loaded_cur, ImportOptions(target=codex_dir))
+            self.assertEqual(res_cdx[0].status, "imported")
+            loaded_cdx = codex.load_sessions(LoadOptions(source=codex_dir / "sessions", include_tools=True))
+            self.assertEqual(len(loaded_cdx), 1)
+            self.assertEqual(loaded_cdx[0].source_harness, "codex")
+            self.assertEqual(len(loaded_cdx[0].messages), 2)
+
+            # 5. Import into Gemini CLI & OpenCode -> read back
+            gem_dir = root / "gemini_tmp"
+            gem = get_adapter("gemini-cli")
+            self.assertEqual(gem.import_sessions([sample], ImportOptions(target=gem_dir))[0].status, "imported")
+            loaded_gem = gem.load_sessions(LoadOptions(source=gem_dir))
+            self.assertEqual(len(loaded_gem), 1)
+            self.assertEqual(loaded_gem[0].source_harness, "gemini-cli")
+
+            oc_dir = root / "opencode"
+            oc = get_adapter("opencode")
+            self.assertEqual(oc.import_sessions([sample], ImportOptions(target=oc_dir))[0].status, "imported")
+            loaded_oc = oc.load_sessions(LoadOptions(source=oc_dir))
+            self.assertEqual(len(loaded_oc), 1)
+            self.assertEqual(loaded_oc[0].source_harness, "opencode")
+
+            # 6. Export and re-parse preserves source_harness
+            exp_dir = root / "exports"
+            exported = export_sessions(loaded_pi, exp_dir, fmt="all")
+            for f in exported[0]["files"]:
+                reparsed = parse_exported_chat(Path(f))
+                self.assertEqual(reparsed.source_harness, "pi")
+                self.assertEqual(len(reparsed.messages), 2)
+
+            # 7. CLI --from-exports on multi-format dir deduplicates to 1 session
+            rc = cli_main(["import", "--from-exports", str(exp_dir), "--to", "claude", "--target", str(root / "cl2"), "--dry-run"])
+            self.assertEqual(rc, 0)
+            loaded_cl2_dry = get_adapter("claude").import_sessions(
+                [parse_exported_chat(exp_dir / Path(exported[0]["files"][0]).name)],
+                ImportOptions(target=root / "cl2"),
+            )
+            self.assertEqual(loaded_cl2_dry[0].status, "imported")
+
+    def test_antigravity_read_and_t3_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ag_root = root / "antigravity"
+            conv_id = "11111111-2222-3333-4444-555555555555"
+            logs_dir = ag_root / "brain" / conv_id / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+
+            # Create conversation_summaries.db
+            cs_db = ag_root / "conversation_summaries.db"
+            conn = sqlite3.connect(str(cs_db))
+            conn.execute(
+                """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL,
+                    workspace_uris TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, 2, ?, ?, '', '', '', '', '')",
+                (
+                    conv_id,
+                    "Sample Antigravity Chat",
+                    "Sample Antigravity Chat",
+                    "2026-12-22 10:00:00+00:00",
+                    '["file:///tmp/ag-proj"]',
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            records = [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": "2026-12-22T09:59:00Z",
+                    "content": "<USER_REQUEST>\nFix the deploy script\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfoo\n</ADDITIONAL_METADATA>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-22T09:59:30Z",
+                    "model": "gemini-4-hydrogen",
+                    "thinking": "Inspecting deploy script",
+                    "content": "Updated deploy.sh and verified exit code 0.",
+                },
+            ]
+            (logs_dir / "transcript.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+
+            ag = get_adapter("antigravity")
+            loaded = ag.load_sessions(LoadOptions(source=ag_root, include_reasoning=True))
+            self.assertEqual(len(loaded), 1)
+            s = loaded[0]
+            self.assertEqual(s.title, "Sample Antigravity Chat")
+            self.assertEqual(s.cwd, "/tmp/ag-proj")
+            self.assertEqual(s.messages[0].text, "Fix the deploy script")
+            self.assertEqual(s.messages[1].text, "Updated deploy.sh and verified exit code 0.")
+            self.assertEqual(s.messages[1].reasoning, ["Inspecting deploy script"])
+
+            # If real T3 statev2.sqlite exists, test importing Antigravity -> T3 -> reading back from T3 copy
+            real_t3 = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+            if real_t3.exists():
+                tmp_t3 = root / "statev2.sqlite"
+                src = sqlite3.connect(f"file:{real_t3}?mode=ro", uri=True)
+                dst = sqlite3.connect(str(tmp_t3))
+                src.backup(dst)
+                dst.close()
+                src.close()
+
+                t3 = get_adapter("t3")
+                res = t3.import_sessions(loaded, ImportOptions(target=tmp_t3, backup=False))
+                self.assertEqual(res[0].status, "imported")
+                self.assertEqual(res[0].target_id, f"import:antigravity:{conv_id}")
+
+                t3_loaded = t3.load_sessions(LoadOptions(source=tmp_t3, session_filter=conv_id))
+                self.assertEqual(len(t3_loaded), 1)
+                self.assertEqual(t3_loaded[0].source_harness, "t3")
+                self.assertEqual(t3_loaded[0].messages[0].text, "Fix the deploy script")
+
+
+if __name__ == "__main__":
+    unittest.main()
