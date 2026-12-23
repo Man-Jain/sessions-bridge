@@ -31,6 +31,7 @@ swiftc \
   -framework SwiftUI \
   -framework UniformTypeIdentifiers \
   "$SCRIPT_DIR/Sources/Models.swift" \
+  "$SCRIPT_DIR/Sources/Theme.swift" \
   "$SCRIPT_DIR/Sources/BridgeRunner.swift" \
   "$SCRIPT_DIR/Sources/ContentView.swift" \
   "$SCRIPT_DIR/Sources/Sheets.swift" \
@@ -58,9 +59,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.6</string>
+  <string>0.1.7</string>
   <key>CFBundleVersion</key>
-  <string>7</string>
+  <string>8</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>

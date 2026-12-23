@@ -5,6 +5,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            for window in NSApp.windows {
+                window.titlebarAppearsTransparent = true
+                window.isMovableByWindowBackground = true
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -19,10 +25,10 @@ struct SessionsBridgeApp: App {
     var body: some Scene {
         WindowGroup("Sessions Bridge") {
             ContentView()
-                .frame(minWidth: 1020, minHeight: 640)
+                .frame(minWidth: 1060, minHeight: 660)
         }
-        .defaultSize(width: 1240, height: 800)
-        .windowStyle(.automatic)
-        .windowToolbarStyle(.unified(showsTitle: true))
+        .defaultSize(width: 1280, height: 820)
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
     }
 }

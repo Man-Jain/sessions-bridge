@@ -25,8 +25,8 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
         }
     }
 
-    var iconName: String {
-        switch name {
+    static func iconName(for harness: String) -> String {
+        switch harness {
         case "codex": return "terminal"
         case "claude": return "sparkles"
         case "antigravity": return "atom"
@@ -35,6 +35,10 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
         case "opencode": return "chevron.left.forwardslash.chevron.right"
         default: return "bubble.left.and.bubble.right"
         }
+    }
+
+    var iconName: String {
+        HarnessInfo.iconName(for: name)
     }
 
     static func accentColor(for harness: String) -> Color {
@@ -70,10 +74,19 @@ struct SessionSummary: Codable, Identifiable, Hashable {
     }
 
     var shortDate: String {
-        guard updated_at.count >= 16 else { return updated_at }
-        let datePart = String(updated_at.prefix(10))
-        let timePart = String(updated_at.dropFirst(11).prefix(5))
-        return "\(datePart) · \(timePart)"
+        SBFormat.relative(updated_at)
+    }
+
+    var harnessDisplayName: String {
+        switch harness {
+        case "codex": return "Codex"
+        case "claude": return "Claude"
+        case "antigravity": return "Antigravity"
+        case "t3": return "T3 Code"
+        case "cursor": return "Cursor"
+        case "opencode": return "OpenCode"
+        default: return harness.capitalized
+        }
     }
 }
 
