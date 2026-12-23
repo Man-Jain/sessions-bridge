@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..import_pipeline import (
+    is_app_process_running,
     load_opencode_provider_info,
     prepare_sessions_for_target,
     resolve_opencode_provider_and_model,
@@ -1025,6 +1026,177 @@ class OpenCodeAdapter(HarnessAdapter):
         except Exception:
             pass
 
+    def _register_desktop_projects(
+        self,
+        rune_db_path: Path,
+        projects: list[tuple[str, str, int]],
+        *,
+        preferred_directory: Optional[str] = None,
+        check_running: bool = True,
+    ) -> tuple[set[str], bool]:
+        """Ensure imported OpenCode project IDs are visible in OpenCode Desktop's sidebar."""
+        if not projects or not rune_db_path.exists():
+            return set(), False
+        if check_running and is_app_process_running(("OpenCode",)):
+            return set(), True
+
+        unique_projects: dict[str, tuple[str, int]] = {}
+        for pid, worktree, ts_ms in projects:
+            if not pid:
+                continue
+            prev = unique_projects.get(pid)
+            if prev is None or ts_ms > prev[1]:
+                unique_projects[pid] = (worktree, ts_ms)
+        if not unique_projects:
+            return set(), False
+
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        newly_registered: set[str] = set()
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(str(rune_db_path), timeout=2.0)
+            conn.execute("PRAGMA busy_timeout = 2000")
+            tables = _table_names(conn)
+            if "state" not in tables:
+                return set(), False
+
+            changed = False
+            row = conn.execute(
+                "SELECT value FROM state WHERE name = 'opencode.global.dat' AND key = 'server'"
+            ).fetchone()
+            srv = _json_loads(row[0], {}) if row else {}
+            if not isinstance(srv, dict):
+                srv = {}
+
+            hidden = srv.get("hidden")
+            if not isinstance(hidden, dict):
+                hidden = {}
+                srv["hidden"] = hidden
+            used = srv.get("usedProjectIDs")
+            if not isinstance(used, dict):
+                used = {}
+                srv["usedProjectIDs"] = used
+            local_used = used.get("local")
+            if not isinstance(local_used, list):
+                local_used = []
+                used["local"] = local_used
+            closed = srv.get("closedProjectIDs")
+            if not isinstance(closed, dict):
+                closed = {}
+                srv["closedProjectIDs"] = closed
+            local_closed = closed.get("local")
+            if not isinstance(local_closed, list):
+                local_closed = []
+                closed["local"] = local_closed
+
+            for pid in unique_projects:
+                if pid not in local_used:
+                    local_used.append(pid)
+                    newly_registered.add(pid)
+                    changed = True
+                if pid in local_closed:
+                    closed["local"] = [x for x in local_closed if x != pid]
+                    local_closed = closed["local"]
+                    changed = True
+                local_hidden = hidden.get("local")
+                if isinstance(local_hidden, list) and pid in local_hidden:
+                    hidden["local"] = [x for x in local_hidden if x != pid]
+                    changed = True
+                elif isinstance(local_hidden, dict) and pid in local_hidden:
+                    del local_hidden[pid]
+                    changed = True
+                if pid in hidden:
+                    del hidden[pid]
+                    changed = True
+
+            if changed:
+                conn.execute(
+                    "INSERT INTO state (name, key, value, updated_at) VALUES ('opencode.global.dat', 'server', ?, ?) "
+                    "ON CONFLICT (name, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (json.dumps(srv, ensure_ascii=False, separators=(",", ":")), now_ms),
+                )
+
+            # Update cached project list so sidebar & quick-launch know about new projects immediately
+            ll_row = conn.execute(
+                "SELECT value FROM state WHERE name = 'opencode.global.dat' AND key = 'rune.launch.list'"
+            ).fetchone()
+            if ll_row and ll_row[0]:
+                ll_obj = _json_loads(ll_row[0], None)
+                if isinstance(ll_obj, dict) and isinstance(ll_obj.get("projects"), list):
+                    ll_changed = False
+                    by_id = {
+                        str(p.get("id")): p
+                        for p in ll_obj["projects"]
+                        if isinstance(p, dict) and p.get("id")
+                    }
+                    for pid, (wt, ts_ms) in unique_projects.items():
+                        if pid in by_id:
+                            t_obj = by_id[pid].get("time")
+                            if isinstance(t_obj, dict) and int(t_obj.get("active") or 0) < ts_ms:
+                                t_obj["active"] = ts_ms
+                                ll_changed = True
+                        elif wt:
+                            ll_obj["projects"].insert(
+                                0,
+                                {
+                                    "id": pid,
+                                    "worktree": wt,
+                                    "time": {"active": max(ts_ms, now_ms)},
+                                    "icon": {"url": "", "override": "", "color": ""},
+                                    "sandboxes": [],
+                                    "commands": {"start": ""},
+                                },
+                            )
+                            ll_changed = True
+                    if ll_changed:
+                        changed = True
+                        conn.execute(
+                            "INSERT INTO state (name, key, value, updated_at) VALUES ('opencode.global.dat', 'rune.launch.list', ?, ?) "
+                            "ON CONFLICT (name, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                            (json.dumps(ll_obj, ensure_ascii=False, separators=(",", ":")), now_ms),
+                        )
+
+            # Select the newly imported project directory on Home screen so sessions are immediately shown
+            if preferred_directory and os.path.isdir(preferred_directory):
+                lay_row = conn.execute(
+                    "SELECT value FROM state WHERE name = 'opencode.global.dat' AND key = 'layout'"
+                ).fetchone()
+                lay_obj = _json_loads(lay_row[0], {}) if lay_row else {}
+                if not isinstance(lay_obj, dict):
+                    lay_obj = {}
+                home_obj = lay_obj.get("home")
+                if not isinstance(home_obj, dict):
+                    home_obj = {}
+                    lay_obj["home"] = home_obj
+                sel_obj = home_obj.get("selection")
+                if not isinstance(sel_obj, dict):
+                    sel_obj = {}
+                    home_obj["selection"] = sel_obj
+                if sel_obj.get("directory") != preferred_directory or not sel_obj.get("server"):
+                    sel_obj["server"] = sel_obj.get("server") or "sidecar"
+                    sel_obj["directory"] = preferred_directory
+                    changed = True
+                    conn.execute(
+                        "INSERT INTO state (name, key, value, updated_at) VALUES ('opencode.global.dat', 'layout', ?, ?) "
+                        "ON CONFLICT (name, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        (json.dumps(lay_obj, ensure_ascii=False, separators=(",", ":")), now_ms),
+                    )
+
+            if changed:
+                # Clear RNB2 boot snapshot & journal so OpenCode Desktop reloads updated state on launch
+                for tbl in ("boot", "journal", "journal_meta"):
+                    if tbl in tables:
+                        conn.execute(f"DELETE FROM {tbl}")
+                conn.commit()
+            return newly_registered, False
+        except sqlite3.OperationalError:
+            return set(), True
+        except Exception:
+            return set(), False
+        finally:
+            if conn is not None:
+                conn.close()
+
     def _import_to_sqlite(self, db_path: Path, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:
         results: list[ImportResult] = []
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -1035,6 +1207,10 @@ class OpenCodeAdapter(HarnessAdapter):
         live_svc = self._discover_live_service() if (is_default_target and not options.dry_run) else None
         if live_svc is not None:
             connected_providers = connected_providers | live_svc[2]
+
+        desktop_projects_to_register: list[tuple[str, str, int]] = []
+        preferred_dir: Optional[str] = None
+        preferred_ts: int = -1
 
         existing_rows: dict[str, tuple[str, str]] = {}
         if db_path.exists():
@@ -1058,6 +1234,8 @@ class OpenCodeAdapter(HarnessAdapter):
                 sid = prep.target_id
                 kept = prep.messages
                 resolved = _resolve_opencode_project(prep.cwd)
+                if not options.dry_run:
+                    desktop_projects_to_register.append((resolved.project_id, resolved.worktree, _iso_to_ms(prep.updated_at, now_ms)))
                 provider_id, model_id = resolve_opencode_provider_and_model(
                     prep.source,
                     options,
@@ -1085,6 +1263,11 @@ class OpenCodeAdapter(HarnessAdapter):
                     results.append(ImportResult(self.name, prep.source_harness, prep.session_id, sid, prep.title, "dry_run", len(kept), str(db_path)))
                     continue
 
+                ts_val = _iso_to_ms(prep.updated_at, now_ms)
+                if os.path.isdir(resolved.worktree) and ts_val >= preferred_ts:
+                    preferred_ts = ts_val
+                    preferred_dir = resolved.worktree
+
                 if live_svc is not None and os.path.isdir(resolved.directory):
                     if self._live_import_session(
                         url=live_svc[0],
@@ -1099,7 +1282,7 @@ class OpenCodeAdapter(HarnessAdapter):
                         self._prune_legacy_wrong_project_rows(db_path, resolved)
                         existing_rows[sid] = (
                             resolved.project_id,
-                            json.dumps({"id": model_id, "providerID": provider_id}, ensure_ascii=False),
+                            json.dumps({"id": model_id, "providerID": provider_id, "variant": "default"}, ensure_ascii=False),
                         )
                         results.append(
                             ImportResult(
@@ -1153,7 +1336,7 @@ class OpenCodeAdapter(HarnessAdapter):
 
                 created_ms = _iso_to_ms(prep.created_at, now_ms)
                 updated_ms = max(created_ms, _iso_to_ms(prep.updated_at, now_ms))
-                model_json = json.dumps({"id": model_id, "providerID": provider_id}, ensure_ascii=False)
+                model_json = json.dumps({"id": model_id, "providerID": provider_id, "variant": "default"}, ensure_ascii=False)
                 slug_base = re.sub(r"[^a-z0-9]+", "-", (prep.title or "imported").lower()).strip("-")[:20] or "imported"
                 slug = f"{slug_base}-{sid[4:10]}"
 
@@ -1278,6 +1461,28 @@ class OpenCodeAdapter(HarnessAdapter):
         finally:
             if conn is not None:
                 conn.close()
+
+        if is_default_target and not options.dry_run and desktop_projects_to_register:
+            if preferred_dir is None:
+                # If all processed sessions were skipped_existing, still select latest worktree if registering a new project
+                for _pid, wt, ts_val in desktop_projects_to_register:
+                    if wt and os.path.isdir(wt) and ts_val >= preferred_ts:
+                        preferred_ts = ts_val
+                        preferred_dir = wt
+            newly_reg, desktop_running = self._register_desktop_projects(
+                DEFAULT_OPENCODE_RUNE_DIR / "opencode.sqlite",
+                desktop_projects_to_register,
+                preferred_directory=preferred_dir,
+            )
+            if desktop_running:
+                for res in results:
+                    if res.status != "dry_run":
+                        res.detail += " (OpenCode is open — quit & reopen OpenCode if project doesn't appear in sidebar)"
+            elif newly_reg:
+                for res in results:
+                    if res.status != "dry_run":
+                        res.detail += " (project registered in OpenCode sidebar)"
+
         return results
 
     def import_sessions(self, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:

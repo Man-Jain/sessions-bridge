@@ -281,6 +281,12 @@ class T3Adapter(HarnessAdapter):
                             cwd = str(rt_payload["cwd"])
                     except Exception:
                         pass
+                wt_path = tpayload.get("worktreePath")
+                scratch_root = str(Path.home() / ".t3" / "scratch")
+                if (not cwd or os.path.normpath(cwd) == os.path.normpath(scratch_root)) and isinstance(wt_path, str) and wt_path:
+                    norm_wt = os.path.normpath(wt_path)
+                    if not norm_wt.startswith(os.path.normpath(scratch_root) + "/") and os.path.isdir(norm_wt):
+                        cwd = norm_wt
 
                 model_sel = tpayload.get("modelSelection") or {}
                 model = model_sel.get("model") if isinstance(model_sel, dict) else None

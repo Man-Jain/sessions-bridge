@@ -858,7 +858,7 @@ class SessionsBridgeTests(unittest.TestCase):
             conn = sqlite3.connect(str(oc_db))
             srow = conn.execute("SELECT project_id, model FROM session_v2 WHERE id = ?", (sid,)).fetchone()
             self.assertEqual(srow[0], res_plain.project_id)
-            self.assertEqual(json.loads(srow[1]), {"id": "big-pickle", "providerID": "opencode"})
+            self.assertEqual(json.loads(srow[1]), {"id": "big-pickle", "providerID": "opencode", "variant": "default"})
             orphan_wrong = conn.execute("SELECT COUNT(*) FROM project WHERE id = ?", (wrong_pid,)).fetchone()[0]
             self.assertEqual(orphan_wrong, 0)
             conn.close()
@@ -935,6 +935,45 @@ class SessionsBridgeTests(unittest.TestCase):
                 self.assertEqual(len(chat_msgs), 2)
                 self.assertEqual(chat_msgs[0]["text"], "hi")
                 self.assertEqual(chat_msgs[1]["content"][-1]["text"], "Hello! How can I help?")
+
+            # Verify OpenCode Desktop (Rune) sidebar registration adds project_id to usedProjectIDs and clears boot cache
+            rune_db = root / "rune" / "opencode.sqlite"
+            rune_db.parent.mkdir(parents=True)
+            rconn = sqlite3.connect(str(rune_db))
+            rconn.execute("CREATE TABLE state (name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (name, key))")
+            rconn.execute("CREATE TABLE boot (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
+            rconn.execute("CREATE TABLE journal (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
+            rconn.execute("CREATE TABLE journal_meta (id INTEGER PRIMARY KEY, location BLOB NOT NULL)")
+            rconn.execute(
+                "INSERT INTO state (name, key, value, updated_at) VALUES ('opencode.global.dat', 'server', ?, 1)",
+                (json.dumps({"hidden": {"local": [res_plain.project_id]}, "usedProjectIDs": {"local": ["existing-id"]}, "closedProjectIDs": {"local": [res_plain.project_id]}}),),
+            )
+            rconn.execute(
+                "INSERT INTO state (name, key, value, updated_at) VALUES ('opencode.global.dat', 'layout', ?, 1)",
+                (json.dumps({"home": {"selection": {"server": "sidecar", "directory": "/tmp/old"}}}),),
+            )
+            rconn.execute("INSERT INTO boot (id, data) VALUES (1, ?)", (b"stale",))
+            rconn.commit()
+            rconn.close()
+
+            newly_reg, blocked = oc._register_desktop_projects(
+                rune_db,
+                [(res_plain.project_id, res_plain.worktree, 9999)],
+                preferred_directory=res_plain.worktree,
+                check_running=False,
+            )
+            self.assertFalse(blocked)
+            self.assertEqual(newly_reg, {res_plain.project_id})
+
+            rconn = sqlite3.connect(str(rune_db))
+            srv_after = json.loads(rconn.execute("SELECT value FROM state WHERE name='opencode.global.dat' AND key='server'").fetchone()[0])
+            self.assertEqual(srv_after["usedProjectIDs"]["local"], ["existing-id", res_plain.project_id])
+            self.assertNotIn(res_plain.project_id, srv_after["closedProjectIDs"]["local"])
+            self.assertNotIn(res_plain.project_id, srv_after["hidden"].get("local", []))
+            lay_after = json.loads(rconn.execute("SELECT value FROM state WHERE name='opencode.global.dat' AND key='layout'").fetchone()[0])
+            self.assertEqual(lay_after["home"]["selection"]["directory"], res_plain.worktree)
+            self.assertEqual(rconn.execute("SELECT COUNT(*) FROM boot").fetchone()[0], 0)
+            rconn.close()
 
 
 if __name__ == "__main__":

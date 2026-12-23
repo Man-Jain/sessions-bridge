@@ -486,7 +486,7 @@ struct SidebarView: View {
 
             // Bottom subtle status bar
             HStack(spacing: 6) {
-                Text("v0.1.9")
+                Text("v0.1.10")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Spacer()

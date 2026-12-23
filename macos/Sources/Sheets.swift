@@ -285,9 +285,18 @@ final class MigrateSheetState: ObservableObject {
                 app.terminate()
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            guard let self else { return }
-            self.refreshRunningAppStatus(for: self.targetHarness)
+        for delay in [0.9, 1.8] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.refreshRunningAppStatus(for: self.targetHarness)
+            }
+        }
+    }
+
+    func openOpenCodeApp() {
+        let appURL = URL(fileURLWithPath: "/Applications/OpenCode.app")
+        if FileManager.default.fileExists(atPath: appURL.path) {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
         }
     }
 }
@@ -623,6 +632,25 @@ struct MigrateSheet: View {
                     Label("Preview mode enabled — no files modified", systemImage: "shield.lefthalf.filled")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                } else if state.targetHarness == "opencode", state.importResponse != nil,
+                          FileManager.default.fileExists(atPath: "/Applications/OpenCode.app") {
+                    Button {
+                        if state.runningAppName != nil {
+                            state.quitTargetApp()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                state.openOpenCodeApp()
+                            }
+                        } else {
+                            state.openOpenCodeApp()
+                        }
+                    } label: {
+                        Label(
+                            state.runningAppName != nil ? "Relaunch OpenCode" : "Open OpenCode",
+                            systemImage: "arrow.up.forward.app"
+                        )
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
                 }
                 Spacer()
                 Button("Close") { onClose() }
