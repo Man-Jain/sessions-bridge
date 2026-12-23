@@ -10,8 +10,8 @@ A zero-dependency Python CLI and library to **detect**, **export** (Markdown, Pl
 | **Claude Code** | `claude` | `projects/*/*.jsonl` + `sessions-index.json` | `projects/<slug>/<uuid>.jsonl` + `sessions-index.json` | `~/.claude/projects` |
 | **Antigravity (`agy`)** | `antigravity` (`agy`) | `brain/*/transcript.jsonl` + `conversation_summaries.db` | `--mode bundle` (Markdown), `--mode api` (`ConversationService`), `--mode cli` (`agy -p`) | `~/.gemini/antigravity` & `~/.t3/userdata/providers/antigravity/*/antigravity-acp` |
 | **T3 Code** | `t3` | `statev2.sqlite` (`orchestration_v2_*`) | `statev2.sqlite` (`orchestration_v2_*` + FTS5 + `.bak-*` backup) | `~/.t3/userdata/statev2.sqlite` |
-| **Cursor** | `cursor` | `projects/*/agent-transcripts/*/*.jsonl` (+ `~/.grok/agent-host-daemon` metadata) | `projects/<slug>/agent-transcripts/<uuid>/<uuid>.jsonl` | `~/.cursor/projects` |
-| **OpenCode** | `opencode` | `storage/session`, `message`, `part` | `storage/session`, `message`, `part` | `~/.local/share/opencode` |
+| **Grok Build / Cursor** | `cursor` | `~/.grok/agent-host-daemon/sessions/*/session.sqlite` + `projects/*/agent-transcripts/*/*.jsonl` | `~/.grok/agent-host-daemon/sessions` (`session.sqlite` + `sidebar-state.json`) + `agent-transcripts` | `~/.grok/agent-host-daemon/sessions` & `~/.cursor/projects` |
+| **OpenCode** | `opencode` | `opencode.db` (`session_v2`/`session_message`/`session_part` & v1) + `storage/` | `opencode.db` (`session_v2`, `session_message`, `session_part`) + legacy `storage/` | `~/.local/share/opencode/opencode.db` |
 
 ## Requirements
 
@@ -43,7 +43,7 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
 # Optional: package a drag-and-drop DMG or install into Applications
-./macos/build_dmg.sh 0.1.2
+./macos/build_dmg.sh 0.1.3
 ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
 

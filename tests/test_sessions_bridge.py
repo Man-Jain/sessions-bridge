@@ -176,13 +176,26 @@ class SessionsBridgeTests(unittest.TestCase):
                     proc.kill()
                     proc.wait(timeout=5)
 
-            # 4. Import into OpenCode -> read back
+            # 4. Import into OpenCode SQLite (opencode.db) -> read back & verify overwrite/reasoning
             oc_dir = root / "opencode"
             oc = get_adapter("opencode")
-            self.assertEqual(oc.import_sessions([sample], ImportOptions(target=oc_dir))[0].status, "imported")
-            loaded_oc = oc.load_sessions(LoadOptions(source=oc_dir))
+            res_oc = oc.import_sessions([sample], ImportOptions(target=oc_dir))
+            self.assertEqual(res_oc[0].status, "imported")
+            self.assertTrue((oc_dir / "opencode.db").exists())
+            loaded_oc = oc.load_sessions(LoadOptions(source=oc_dir, include_reasoning=True))
             self.assertEqual(len(loaded_oc), 1)
             self.assertEqual(loaded_oc[0].source_harness, "opencode")
+            self.assertEqual(len(loaded_oc[0].messages), 2)
+            self.assertIn("How do I migrate", loaded_oc[0].messages[0].text)
+            self.assertEqual(loaded_oc[0].messages[1].reasoning, ["Checked adapters."])
+            self.assertEqual(oc.import_sessions([sample], ImportOptions(target=oc_dir))[0].status, "skipped_existing")
+            self.assertEqual(oc.import_sessions([sample], ImportOptions(target=oc_dir, overwrite=True))[0].status, "overwritten")
+
+            # 4b. Legacy OpenCode JSON storage roundtrip
+            oc_legacy = root / "opencode_legacy"
+            (oc_legacy / "storage").mkdir(parents=True)
+            self.assertEqual(oc.import_sessions([sample], ImportOptions(target=oc_legacy))[0].status, "imported")
+            self.assertEqual(len(oc.load_sessions(LoadOptions(source=oc_legacy))), 1)
 
             # 5. Export and re-parse preserves source_harness
             exp_dir = root / "exports"
