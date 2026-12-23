@@ -8,7 +8,7 @@ A zero-dependency Python CLI and library to **detect**, **export** (Markdown, Pl
 | --- | --- | --- | --- | --- |
 | **Codex** | `codex` | `.jsonl` & `.jsonl.zst` + `session_index.jsonl` / `state_5.sqlite` | Rollout `.jsonl` + `session_index.jsonl` + `state_5.sqlite` | `~/.codex/sessions` |
 | **Claude Code** | `claude` | `projects/*/*.jsonl` + `sessions-index.json` | `projects/<slug>/<uuid>.jsonl` + `sessions-index.json` | `~/.claude/projects` |
-| **Antigravity (`agy`)** | `antigravity` (`agy`) | `brain/*/transcript.jsonl` + `conversation_summaries.db` | `--mode bundle` (Markdown), `--mode api` (`ConversationService`), `--mode cli` (`agy -p`) | `~/.gemini/antigravity` & `~/.t3/userdata/providers/antigravity/*/antigravity-acp` |
+| **Antigravity (`agy`)** | `antigravity` (`agy`) | `brain/*/transcript.jsonl` + `conversation_summaries.db` | `--mode local` (native `conversations/*.db`, `annotations/*.pbtxt`, `conversation_summaries.db`), `--mode cli` (`agy --app_data_dir antigravity`), `--mode bundle`, `--mode api` | `~/.gemini/antigravity` & `~/.t3/userdata/providers/antigravity/*/antigravity-acp` |
 | **T3 Code** | `t3` | `statev2.sqlite` (`orchestration_v2_*`) | `statev2.sqlite` (`orchestration_v2_*` + FTS5 + `.bak-*` backup) | `~/.t3/userdata/statev2.sqlite` |
 | **Grok Build / Cursor** | `cursor` | `~/.grok/agent-host-daemon/sessions/*/session.sqlite` + `projects/*/agent-transcripts/*/*.jsonl` | `~/.grok/agent-host-daemon/sessions` (`session.sqlite` + `sidebar-state.json`) + `agent-transcripts` | `~/.grok/agent-host-daemon/sessions` & `~/.cursor/projects` |
 | **OpenCode** | `opencode` | `opencode.db` (`session_v2`/`session_message`/`session_part` & v1) + `storage/` | `opencode.db` (`session_v2`, `session_message`, `session_part`) + legacy `storage/` | `~/.local/share/opencode/opencode.db` |
@@ -43,7 +43,7 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
 # Optional: package a drag-and-drop DMG or install into Applications
-./macos/build_dmg.sh 0.1.4
+./macos/build_dmg.sh 0.1.5
 ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
 
@@ -107,10 +107,10 @@ python3 sessions_bridge.py import --from opencode --to cursor --limit 5
 # T3 Code -> Codex
 python3 sessions_bridge.py import --from t3 --to codex --limit 5
 
-# Any harness -> Antigravity (offline Markdown bundle, live ConversationService API, or agy CLI)
-python3 sessions_bridge.py import --from t3 --to antigravity --mode bundle --limit 10
-python3 sessions_bridge.py import --from codex --to antigravity --mode api --session <id>
+# Any harness -> Antigravity (default native local store, agy CLI, offline bundle, or API)
+python3 sessions_bridge.py import --from t3 --to antigravity --limit 10
 python3 sessions_bridge.py import --from claude --to antigravity --mode cli --session <id>
+python3 sessions_bridge.py import --from codex --to antigravity --mode bundle --limit 10
 ```
 
 ### 5. Import from previously exported `.md` / `.txt` / `.json` files
@@ -147,7 +147,7 @@ python3 sessions_bridge.py import --from-exports ./exported_chats --to claude --
 - `--max-messages <n>`: Cap imported messages per session (`0` = unlimited, default: `200`).
 - `--project-id <id>`: Explicit T3 or Antigravity project ID (otherwise matched automatically by `cwd`).
 - `--model <name>`: Override target model metadata.
-- `--mode <bundle|api|cli>`: Antigravity import mode (default: `bundle`).
+- `--mode <local|cli|bundle|api>`: Antigravity import mode (default: `local`).
 - `--t3-provider <name>`: Explicit T3 `default_provider` / `providerInstanceId`.
 - `--dry-run`: Preview changes without writing files or modifying databases.
 

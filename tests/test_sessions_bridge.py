@@ -350,12 +350,13 @@ class SessionsBridgeTests(unittest.TestCase):
         )
         self.assertEqual(strip_harness_boilerplate(cursor_wrapped, "cursor"), "Hello this is test chat")
 
-        # Verify Antigravity CLI defaults to "Gemini 3.8 Flash" and passes --disable-slash-commands
+        # Verify Antigravity CLI defaults to "Gemini 3.8 Flash" and passes --app_data_dir antigravity
         ag = get_adapter("antigravity")
         sample = _sample_session(source_harness="cursor", sid="cur-ag-1")
         dry = ag.import_sessions([sample], ImportOptions(mode="cli", dry_run=True))
         self.assertEqual(dry[0].status, "dry_run")
         self.assertIn("Gemini 3.8 Flash", dry[0].detail)
+        self.assertIn("--app_data_dir antigravity", dry[0].detail)
 
         # Verify CodexAdapter strips assistant & user tags when loading
         with tempfile.TemporaryDirectory() as tmp:
@@ -393,6 +394,91 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0].messages[0].text, "Check logs for errors.")
             self.assertEqual(loaded[0].messages[1].text, "All services healthy.")
+
+    def test_antigravity_local_store_import_and_roundtrip(self) -> None:
+        ag = get_adapter("antigravity")
+        sample = _sample_session(source_harness="cursor", sid="cursor-chat-42")
+        with tempfile.TemporaryDirectory() as tmp:
+            ag_root = Path(tmp) / "antigravity"
+
+            dry = ag.import_sessions([sample], ImportOptions(target=ag_root, dry_run=True))
+            self.assertEqual(dry[0].status, "dry_run")
+            self.assertFalse((ag_root / "conversations").exists())
+
+            res = ag.import_sessions(
+                [sample],
+                ImportOptions(target=ag_root),
+            )
+            self.assertEqual(res[0].status, "imported")
+            cid = res[0].target_id
+            conv_db = ag_root / "conversations" / f"{cid}.db"
+            pbtxt = ag_root / "annotations" / f"{cid}.pbtxt"
+            cs_db = ag_root / "conversation_summaries.db"
+            self.assertTrue(conv_db.exists())
+            self.assertTrue(pbtxt.exists())
+            self.assertTrue(cs_db.exists())
+            self.assertIn('title:"Cross-harness migration test"', pbtxt.read_text(encoding="utf-8"))
+
+            # Verify DB contents
+            c1 = sqlite3.connect(str(conv_db))
+            meta_row = c1.execute("SELECT cascade_id, trajectory_type, source FROM trajectory_meta").fetchone()
+            self.assertEqual(meta_row, (cid, 4, 1))
+            step_rows = c1.execute("SELECT idx, step_type, status FROM steps ORDER BY idx").fetchall()
+            self.assertEqual(step_rows, [(0, 14, 3), (1, 15, 3)])
+            c1.close()
+
+            c2 = sqlite3.connect(str(cs_db))
+            sum_row = c2.execute(
+                "SELECT title, step_count, source, app_data_dir, workspace_uris, length(raw_summary) "
+                "FROM conversation_summaries WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+            self.assertEqual(sum_row[0], "Cross-harness migration test")
+            self.assertEqual(sum_row[1], 2)
+            self.assertEqual(sum_row[2], "")
+            self.assertEqual(sum_row[3], "antigravity")
+            self.assertIn("file:///tmp/demo-workspace", sum_row[4])
+            self.assertGreater(sum_row[5], 20)
+            c2.close()
+
+            # Duplicate skipped, overwrite replaces
+            self.assertEqual(
+                ag.import_sessions([sample], ImportOptions(target=ag_root))[0].status,
+                "skipped_existing",
+            )
+            self.assertEqual(
+                ag.import_sessions([sample], ImportOptions(target=ag_root, overwrite=True))[0].status,
+                "overwritten",
+            )
+
+            # Read back via AntigravityAdapter
+            loaded = ag.load_sessions(LoadOptions(source=ag_root, include_reasoning=True))
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].session_id, cid)
+            self.assertEqual(loaded[0].title, "Cross-harness migration test")
+            self.assertEqual(loaded[0].cwd, "/tmp/demo-workspace")
+            self.assertIn("How do I migrate", loaded[0].messages[0].text)
+            self.assertEqual(loaded[0].messages[1].reasoning, ["Checked adapters."])
+
+            # Verify live `agy` CLI recognizes the local DB when installed
+            import shutil, subprocess
+            if shutil.which("agy"):
+                proc = subprocess.run(
+                    [
+                        "agy",
+                        "--gemini_dir",
+                        str(Path(tmp)),
+                        "--app_data_dir",
+                        "antigravity",
+                        "conversations",
+                        "list",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                self.assertIn(cid, proc.stdout)
 
 
 if __name__ == "__main__":

@@ -140,7 +140,7 @@ def _add_import_target_args(p: argparse.ArgumentParser, *, require_to: bool) -> 
     p.add_argument("--max-messages", type=int, default=200, help="Max messages per session (0 = unlimited, default: 200)")
     p.add_argument("--project-id", default=None, help="Explicit target project ID (T3 / Antigravity)")
     p.add_argument("--model", default=None, help="Target model override")
-    p.add_argument("--mode", default=None, help="Target mode (Antigravity: bundle, api, cli)")
+    p.add_argument("--mode", default=None, help="Target mode (Antigravity: local [default], cli, bundle, api)")
     p.add_argument("--t3-provider", default=None, help="Explicit T3 default_provider / providerInstanceId")
     p.add_argument("--empty", action="store_true", help="Create titled conversation without seed prompt (Antigravity api)")
     p.add_argument("--max-context-chars", type=int, default=24000, help="Max transcript chars for Antigravity seed prompt")

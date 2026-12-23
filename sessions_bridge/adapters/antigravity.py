@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
+import re
 import sqlite3
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -26,8 +30,10 @@ from .base import (
     ImportOptions,
     ImportResult,
     LoadOptions,
+    deterministic_uuid,
     filter_sessions,
     find_binary,
+    trim_messages,
 )
 
 
@@ -281,6 +287,517 @@ def _create_via_conversation_service(
     return str(cid)
 
 
+def _pb_varint(val: int) -> bytes:
+    if val < 0:
+        val = 0
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_field_varint(field_num: int, val: int) -> bytes:
+    return _pb_varint((field_num << 3) | 0) + _pb_varint(val)
+
+
+def _pb_field_bytes(field_num: int, data: bytes) -> bytes:
+    return _pb_varint((field_num << 3) | 2) + _pb_varint(len(data)) + data
+
+
+def _pb_field_str(field_num: int, text: str) -> bytes:
+    return _pb_field_bytes(field_num, text.encode("utf-8"))
+
+
+def _parse_ts_parts(iso_str: str, fallback_sec: Optional[float] = None) -> tuple[int, int, str, str]:
+    dt: Optional[datetime] = None
+    raw = (iso_str or "").strip()
+    if raw:
+        try:
+            iso_fixed = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            dt = datetime.fromisoformat(iso_fixed)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+        except Exception:
+            dt = None
+    if dt is None:
+        epoch = fallback_sec if fallback_sec is not None else time.time()
+        dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    sec = max(0, int(dt.timestamp()))
+    nanos = max(0, int(dt.microsecond) * 1000)
+    sqlite_str = dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{dt.microsecond:06d}+00:00"
+    iso_z = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return sec, nanos, sqlite_str, iso_z
+
+
+def _pb_timestamp(sec: int, nanos: int) -> bytes:
+    data = _pb_field_varint(1, sec)
+    if nanos:
+        data += _pb_field_varint(2, nanos)
+    return data
+
+
+def _cwd_to_file_uri(cwd: str) -> str:
+    clean = (cwd or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("file://"):
+        return clean
+    if os.path.isabs(clean):
+        return "file://" + urllib.parse.quote(clean, safe="/:@-._~")
+    return "file://" + urllib.parse.quote("/" + clean.lstrip("/"), safe="/:@-._~")
+
+
+def _pbtxt_escape(text: str) -> str:
+    clean = re.sub(r"\s+", " ", (text or "")).strip()
+    return (
+        clean.replace("\\", "\\\\")
+        .replace('"', '\\"')
+    )
+
+
+def _format_step_text(msg: ChatMessage, *, include_tools: bool) -> str:
+    parts: list[str] = []
+    body = (msg.text or "").strip()
+    if body:
+        parts.append(body)
+    if include_tools and msg.tools:
+        tool_lines = []
+        for t in msg.tools:
+            prefix = "Tool Call" if t.kind == "call" else "Tool Output"
+            snippet = (t.content or "").strip()
+            if len(snippet) > 1500:
+                snippet = snippet[:1500] + "\n... [truncated]"
+            tool_lines.append(f"[{prefix}: {t.name}]\n{snippet}" if snippet else f"[{prefix}: {t.name}]")
+        if tool_lines:
+            parts.append("\n\n".join(tool_lines))
+    return "\n\n".join(parts).strip() or "(empty message)"
+
+
+def _ensure_conversation_summaries_schema(conn: sqlite3.Connection) -> set[str]:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            preview TEXT NOT NULL DEFAULT "",
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time DATETIME NOT NULL,
+            workspace_uris TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT "",
+            source TEXT NOT NULL DEFAULT "",
+            project_id TEXT NOT NULL DEFAULT "",
+            agent_name TEXT NOT NULL DEFAULT "",
+            parent_conversation_id TEXT NOT NULL DEFAULT "",
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            battle_id TEXT NOT NULL DEFAULT "",
+            winning_conversation_id TEXT NOT NULL DEFAULT "",
+            not_fully_idle NUMERIC NOT NULL DEFAULT false,
+            killed NUMERIC NOT NULL DEFAULT false,
+            last_user_input_time DATETIME NOT NULL,
+            last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
+            app_data_dir TEXT NOT NULL DEFAULT "",
+            raw_summary BLOB,
+            group_id TEXT NOT NULL DEFAULT ""
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_conversation_summaries_last_user_input_time "
+        "ON conversation_summaries(last_user_input_time)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_conversation_summaries_last_modified_time "
+        "ON conversation_summaries(last_modified_time)"
+    )
+    return {str(row[1]) for row in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+
+
+def _resolve_ag_project_id(
+    conn: Optional[sqlite3.Connection],
+    file_uri: str,
+    explicit_project_id: Optional[str],
+) -> str:
+    if explicit_project_id:
+        return explicit_project_id
+    if conn is not None and file_uri:
+        try:
+            ws_json = json.dumps([file_uri])
+            row = conn.execute(
+                """
+                SELECT project_id FROM conversation_summaries
+                WHERE workspace_uris = ? AND project_id != '' AND project_id != 'default-cli-project'
+                ORDER BY last_modified_time DESC
+                LIMIT 1
+                """,
+                (ws_json,),
+            ).fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except Exception:
+            pass
+    return "outside-of-project"
+
+
+def _write_conv_sqlite(
+    conv_db_path: Path,
+    *,
+    cid: str,
+    tid: str,
+    traj_meta_blob: bytes,
+    step_rows: list[tuple[int, int, int, bytes, bytes]],
+) -> None:
+    conv_db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = conv_db_path.with_suffix(".db.tmp")
+    if tmp_path.exists():
+        tmp_path.unlink()
+    conn = sqlite3.connect(str(tmp_path), timeout=30.0)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE trajectory_meta (
+                trajectory_id text PRIMARY KEY,
+                cascade_id text,
+                trajectory_type integer,
+                source integer
+            );
+            CREATE TABLE trajectory_metadata_blob (
+                id text PRIMARY KEY DEFAULT "main",
+                data blob
+            );
+            CREATE TABLE steps (
+                idx integer PRIMARY KEY,
+                step_type integer NOT NULL DEFAULT 0,
+                status integer NOT NULL DEFAULT 0,
+                has_subtrajectory numeric NOT NULL DEFAULT false,
+                metadata blob,
+                error_details blob,
+                permissions blob,
+                task_details blob,
+                render_info blob,
+                step_payload blob,
+                step_format integer NOT NULL DEFAULT 0
+            );
+            CREATE TABLE gen_metadata (
+                idx integer PRIMARY KEY,
+                invocation_id text NOT NULL,
+                generator_model text NOT NULL DEFAULT "",
+                payload blob
+            );
+            CREATE TABLE executor_metadata (
+                invocation_id text PRIMARY KEY,
+                payload blob
+            );
+            CREATE TABLE parent_references (
+                id integer PRIMARY KEY AUTOINCREMENT,
+                step_idx integer NOT NULL DEFAULT 0,
+                parent_type integer NOT NULL DEFAULT 0,
+                payload blob
+            );
+            CREATE TABLE battle_mode_infos (
+                battle_id text PRIMARY KEY,
+                payload blob
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO trajectory_meta (trajectory_id, cascade_id, trajectory_type, source) VALUES (?, ?, 4, 1)",
+            (tid, cid),
+        )
+        conn.execute(
+            'INSERT INTO trajectory_metadata_blob (id, data) VALUES ("main", ?)',
+            (traj_meta_blob,),
+        )
+        conn.executemany(
+            "INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) "
+            "VALUES (?, ?, ?, 0, ?, ?, 0)",
+            step_rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    os.replace(tmp_path, conv_db_path)
+
+
+def _import_session_to_local_store(
+    session: Session,
+    *,
+    ag_root: Path,
+    options: ImportOptions,
+    summaries_conn: Optional[sqlite3.Connection],
+    summary_cols: set[str],
+    has_fts: bool,
+) -> tuple[str, str, str, int]:
+    cid = deterministic_uuid("antigravity", f"{session.source_harness}:{session.session_id}")
+    conv_db_path = ag_root / "conversations" / f"{cid}.db"
+    existed = conv_db_path.exists()
+    if existed and not options.overwrite:
+        return "skipped_existing", cid, str(conv_db_path), 0
+
+    kept, _ = trim_messages(session.messages, options.max_messages)
+    if not kept:
+        kept = [
+            ChatMessage(
+                role="user",
+                text="(imported empty session)",
+                raw_text="(imported empty session)",
+                timestamp=session.created_at or session.updated_at,
+            )
+        ]
+
+    if options.dry_run:
+        return "dry_run", cid, str(conv_db_path), len(kept)
+
+    tid = deterministic_uuid("antigravity-traj", cid)
+    inv_uuid = deterministic_uuid("antigravity-inv", cid)
+    file_uri = _cwd_to_file_uri(session.cwd)
+    project_id = _resolve_ag_project_id(summaries_conn, file_uri, options.project_id)
+
+    base_epoch = time.time()
+    c_sec, c_nanos, _, _ = _parse_ts_parts(session.created_at or (kept[0].timestamp if kept else ""), base_epoch)
+    u_sec, u_nanos, u_sql, _ = _parse_ts_parts(
+        session.updated_at or (kept[-1].timestamp if kept else ""), float(c_sec + len(kept))
+    )
+
+    ws_info_pb = b""
+    if file_uri:
+        ws_info_pb = _pb_field_str(1, file_uri) + _pb_field_bytes(3, b"")
+
+    traj_meta_blob = b""
+    if ws_info_pb:
+        traj_meta_blob += _pb_field_bytes(1, ws_info_pb)
+    traj_meta_blob += _pb_field_bytes(2, _pb_timestamp(c_sec, c_nanos))
+    traj_meta_blob += _pb_field_str(3, inv_uuid)
+    traj_meta_blob += _pb_field_str(6, cid)
+    if file_uri:
+        traj_meta_blob += _pb_field_str(7, file_uri)
+    traj_meta_blob += _pb_field_str(18, project_id)
+    traj_meta_blob += _pb_field_varint(25, 1)
+
+    step_rows: list[tuple[int, int, int, bytes, bytes]] = []
+    transcript_rows: list[dict] = []
+    user_bodies: list[str] = []
+    agent_bodies: list[str] = []
+    last_user_sec, last_user_nanos, last_user_sql = c_sec, c_nanos, u_sql
+    last_user_step_idx = -1
+    first_user_preview = ""
+
+    for idx, msg in enumerate(kept):
+        s_sec, s_nanos, s_sql, s_iso = _parse_ts_parts(msg.timestamp, float(c_sec + idx))
+        ts_pb = _pb_timestamp(s_sec, s_nanos)
+        step_uuid = deterministic_uuid("antigravity-step", f"{cid}:{idx}")
+        text = _format_step_text(msg, include_tools=bool(msg.tools))
+
+        is_user = msg.role == "user"
+        traj_ref = _pb_field_str(1, tid)
+        if idx > 0:
+            traj_ref += _pb_field_varint(2, idx)
+        traj_ref += _pb_field_varint(3, 1 if is_user else 2)
+        traj_ref += _pb_field_str(4, cid)
+
+        if is_user:
+            last_user_sec, last_user_nanos, last_user_sql = s_sec, s_nanos, s_sql
+            last_user_step_idx = idx
+            user_bodies.append(text)
+            if not first_user_preview:
+                first_user_preview = re.sub(r"\s+", " ", text).strip()[:200]
+
+            step_meta = (
+                _pb_field_bytes(1, ts_pb)
+                + _pb_field_varint(3, 4)
+                + _pb_field_str(12, step_uuid)
+                + _pb_field_bytes(20, traj_ref)
+            )
+            step_19 = (
+                _pb_field_str(2, text)
+                + _pb_field_bytes(3, _pb_field_str(1, text))
+                + _pb_field_bytes(4, b"")
+            )
+            step_pay = (
+                _pb_field_varint(1, 14)
+                + _pb_field_varint(4, 3)
+                + _pb_field_bytes(5, step_meta)
+                + _pb_field_bytes(19, step_19)
+            )
+            step_rows.append((idx, 14, 3, step_meta, step_pay))
+            transcript_rows.append(
+                {
+                    "step_index": idx,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": s_iso,
+                    "content": text,
+                }
+            )
+        else:
+            agent_bodies.append(text)
+            reasoning_text = ""
+            if msg.reasoning:
+                reasoning_text = "\n\n".join(r.strip() for r in msg.reasoning if r.strip())
+
+            step_meta = (
+                _pb_field_bytes(1, ts_pb)
+                + _pb_field_varint(3, 2)
+                + _pb_field_bytes(6, ts_pb)
+                + _pb_field_bytes(7, ts_pb)
+                + _pb_field_bytes(8, ts_pb)
+                + _pb_field_str(12, step_uuid)
+                + _pb_field_bytes(20, traj_ref)
+                + _pb_field_bytes(32, ts_pb)
+            )
+            resp_msg = _pb_field_str(1, text)
+            if reasoning_text:
+                resp_msg += _pb_field_str(3, reasoning_text)
+            resp_msg += _pb_field_str(8, text)
+            step_pay = (
+                _pb_field_varint(1, 15)
+                + _pb_field_varint(4, 3)
+                + _pb_field_bytes(5, step_meta)
+                + _pb_field_bytes(20, resp_msg)
+            )
+            step_rows.append((idx, 15, 3, step_meta, step_pay))
+            rec: dict = {
+                "step_index": idx,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": s_iso,
+                "content": text,
+            }
+            if msg.model or session.model:
+                rec["model"] = msg.model or session.model
+            if reasoning_text:
+                rec["thinking"] = reasoning_text
+            transcript_rows.append(rec)
+
+    title = re.sub(r"\s+", " ", (session.title or "").strip()) or derive_title(
+        kept, f"Imported {session.source_harness} {session.session_id[:8]}"
+    )
+    preview = title or first_user_preview or f"Imported from {session.source_harness}"
+
+    _write_conv_sqlite(
+        conv_db_path,
+        cid=cid,
+        tid=tid,
+        traj_meta_blob=traj_meta_blob,
+        step_rows=step_rows,
+    )
+
+    ann_dir = ag_root / "annotations"
+    ann_dir.mkdir(parents=True, exist_ok=True)
+    view_sec, view_nanos = max(u_sec, c_sec), u_nanos
+    ann_text = f'title:"{_pbtxt_escape(title)}"  last_user_view_time:{{seconds:{view_sec}  nanos:{view_nanos}}}\n'
+    (ann_dir / f"{cid}.pbtxt").write_text(ann_text, encoding="utf-8")
+
+    logs_dir = ag_root / "brain" / cid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in transcript_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    ann_pb = _pb_field_str(1, title) + _pb_field_bytes(7, _pb_timestamp(view_sec, view_nanos))
+    raw_summary = (
+        _pb_field_str(1, title)
+        + _pb_field_varint(2, len(step_rows))
+        + _pb_field_bytes(3, _pb_timestamp(u_sec, u_nanos))
+        + _pb_field_str(4, tid)
+        + _pb_field_varint(5, 1)
+        + _pb_field_bytes(7, _pb_timestamp(c_sec, c_nanos))
+    )
+    if ws_info_pb:
+        raw_summary += _pb_field_bytes(9, ws_info_pb)
+    raw_summary += _pb_field_bytes(10, _pb_timestamp(last_user_sec, last_user_nanos))
+    raw_summary += _pb_field_bytes(15, ann_pb)
+    if last_user_step_idx >= 0:
+        raw_summary += _pb_field_varint(16, last_user_step_idx)
+    raw_summary += _pb_field_bytes(17, traj_meta_blob)
+    raw_summary += _pb_field_varint(22, 4)
+    raw_summary += _pb_field_varint(28, 4)
+
+    if summaries_conn is not None:
+        ws_uris_str = json.dumps([file_uri]) if file_uri else ""
+        row_map = {
+            "conversation_id": cid,
+            "title": title,
+            "preview": preview,
+            "step_count": len(step_rows),
+            "last_modified_time": u_sql,
+            "workspace_uris": ws_uris_str,
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "source": "",
+            "project_id": project_id,
+            "agent_name": "",
+            "parent_conversation_id": "",
+            "nesting_depth": 0,
+            "battle_id": "",
+            "winning_conversation_id": "",
+            "not_fully_idle": 0,
+            "killed": 0,
+            "last_user_input_time": last_user_sql,
+            "last_user_input_step_index": last_user_step_idx,
+            "app_data_dir": "antigravity",
+            "raw_summary": raw_summary,
+            "group_id": "",
+        }
+        cols = [c for c in row_map if c in summary_cols]
+        placeholders = ", ".join("?" for _ in cols)
+        col_sql = ", ".join(cols)
+        summaries_conn.execute(
+            f"INSERT OR REPLACE INTO conversation_summaries ({col_sql}) VALUES ({placeholders})",
+            [row_map[c] for c in cols],
+        )
+        if has_fts:
+            try:
+                summaries_conn.execute(
+                    "DELETE FROM conversations_fts WHERE conversation_id = ?",
+                    (cid,),
+                )
+                proj_label = Path(session.cwd).name if session.cwd else ""
+                summaries_conn.execute(
+                    """
+                    INSERT INTO conversations_fts (
+                        conversation_id, chunk_index, chunk_first_step, chunk_last_step,
+                        last_modified_time, step_count, last_step_created_at, archived,
+                        user_step_byte_offsets, agent_step_byte_offsets,
+                        title, workspace, project, user_body, agent_body
+                    ) VALUES (?, -1, 0, 0, ?, ?, ?, 0, '', '', ?, '', ?, '', '')
+                    """,
+                    (cid, u_sql, len(step_rows), u_sql, title, proj_label),
+                )
+                summaries_conn.execute(
+                    """
+                    INSERT INTO conversations_fts (
+                        conversation_id, chunk_index, chunk_first_step, chunk_last_step,
+                        last_modified_time, step_count, last_step_created_at, archived,
+                        user_step_byte_offsets, agent_step_byte_offsets,
+                        title, workspace, project, user_body, agent_body
+                    ) VALUES (?, 0, 0, ?, ?, 0, ?, 0, '', '', '', '', '', ?, ?)
+                    """,
+                    (
+                        cid,
+                        max(0, len(step_rows) - 1),
+                        u_sql,
+                        u_sql,
+                        "\n".join(user_bodies),
+                        "\n".join(agent_bodies),
+                    ),
+                )
+            except Exception:
+                pass
+
+    status = "overwritten" if existed else "imported"
+    return status, cid, str(conv_db_path), len(kept)
+
+
 def _create_via_agy_cli(
     session: Session,
     *,
@@ -291,6 +808,8 @@ def _create_via_agy_cli(
 ) -> Optional[str]:
     cmd = [
         agy_bin,
+        "--app_data_dir",
+        "antigravity",
         "-p",
         _build_seed_prompt(session, max_chars=max_context_chars),
         "--output-format",
@@ -313,6 +832,39 @@ def _create_via_agy_cli(
         return parsed.get("conversation_id") or parsed.get("conversationId") or parsed.get("session_id")
     except Exception:
         return None
+
+
+def _finalize_cli_conversation(ag_root: Path, cid: str, session: Session) -> None:
+    if not cid:
+        return
+    title = re.sub(r"\s+", " ", (session.title or "").strip()) or f"Imported {session.source_harness}"
+    sec = int(time.time())
+    ann_dir = ag_root / "annotations"
+    ann_dir.mkdir(parents=True, exist_ok=True)
+    ann_path = ann_dir / f"{cid}.pbtxt"
+    if not ann_path.exists():
+        ann_path.write_text(
+            f'title:"{_pbtxt_escape(title)}"  last_user_view_time:{{seconds:{sec}  nanos:0}}\n',
+            encoding="utf-8",
+        )
+    cs_db = ag_root / "conversation_summaries.db"
+    if cs_db.exists():
+        try:
+            conn = sqlite3.connect(str(cs_db), timeout=10.0)
+            conn.execute(
+                """
+                UPDATE conversation_summaries
+                SET title = CASE WHEN title = '' THEN ? ELSE title END,
+                    source = '',
+                    app_data_dir = 'antigravity'
+                WHERE conversation_id = ?
+                """,
+                (title, cid),
+            )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
 
 
 class AntigravityAdapter(HarnessAdapter):
@@ -390,10 +942,84 @@ class AntigravityAdapter(HarnessAdapter):
         return filter_sessions(sessions, options)
 
     def import_sessions(self, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:
-        mode = options.mode or "bundle"
+        mode = options.mode or "local"
         bundle_dir = options.target or DEFAULT_AGY_BUNDLE_DIR
         model = options.model or "flash"
         results: list[ImportResult] = []
+
+        if mode == "local":
+            target = options.target
+            if target is not None:
+                ag_root = target.parent if target.name == "conversation_summaries.db" else target
+            else:
+                ag_root = DEFAULT_AGY_DIR
+
+            cs_db_path = ag_root / "conversation_summaries.db"
+            summaries_conn: Optional[sqlite3.Connection] = None
+            summary_cols: set[str] = set()
+            has_fts = False
+
+            if not options.dry_run:
+                ag_root.mkdir(parents=True, exist_ok=True)
+                if options.backup and cs_db_path.exists():
+                    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    bak_path = cs_db_path.parent / f"{cs_db_path.name}.bak-{ts}"
+                    src_conn = sqlite3.connect(f"file:{cs_db_path}?mode=ro", uri=True, timeout=30.0)
+                    dst_conn = sqlite3.connect(str(bak_path))
+                    try:
+                        src_conn.backup(dst_conn)
+                    finally:
+                        dst_conn.close()
+                        src_conn.close()
+                summaries_conn = sqlite3.connect(str(cs_db_path), timeout=30.0)
+                summary_cols = _ensure_conversation_summaries_schema(summaries_conn)
+                has_fts = bool(
+                    summaries_conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+                    ).fetchone()
+                )
+
+            try:
+                for s in sessions:
+                    try:
+                        status, cid, detail, count = _import_session_to_local_store(
+                            s,
+                            ag_root=ag_root,
+                            options=options,
+                            summaries_conn=summaries_conn,
+                            summary_cols=summary_cols,
+                            has_fts=has_fts,
+                        )
+                        results.append(
+                            ImportResult(
+                                target_harness=self.name,
+                                source_harness=s.source_harness,
+                                session_id=s.session_id,
+                                target_id=cid,
+                                title=s.title,
+                                status=status,
+                                message_count=count,
+                                detail=detail,
+                            )
+                        )
+                    except Exception as exc:
+                        results.append(
+                            ImportResult(
+                                target_harness=self.name,
+                                source_harness=s.source_harness,
+                                session_id=s.session_id,
+                                target_id="",
+                                title=s.title,
+                                status="error",
+                                error=str(exc),
+                            )
+                        )
+                if summaries_conn is not None:
+                    summaries_conn.commit()
+            finally:
+                if summaries_conn is not None:
+                    summaries_conn.close()
+            return results
 
         if mode == "bundle":
             if options.dry_run:
@@ -435,7 +1061,7 @@ class AntigravityAdapter(HarnessAdapter):
             if not options.dry_run and (not addr or not tok):
                 raise RuntimeError(
                     "ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are required for --mode api "
-                    "(or use --mode cli / --mode bundle)."
+                    "(or use --mode local / --mode cli / --mode bundle)."
                 )
             for s in sessions:
                 if options.dry_run:
@@ -503,7 +1129,7 @@ class AntigravityAdapter(HarnessAdapter):
                             title=s.title,
                             status="dry_run",
                             message_count=len(s.messages),
-                            detail=f"{agy_bin} (--model {cli_model})",
+                            detail=f"{agy_bin} --app_data_dir antigravity (--model {cli_model})",
                         )
                     )
                     continue
@@ -527,6 +1153,8 @@ class AntigravityAdapter(HarnessAdapter):
                             )
                         else:
                             raise
+                    if cid:
+                        _finalize_cli_conversation(DEFAULT_AGY_DIR, cid, s)
                     results.append(
                         ImportResult(
                             target_harness=self.name,

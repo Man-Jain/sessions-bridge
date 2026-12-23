@@ -185,7 +185,7 @@ final class MigrateSheetState: ObservableObject {
     @Published var maxMessages: Int = 200
     @Published var includeTools: Bool = false
     @Published var includeReasoning: Bool = false
-    @Published var agyMode: String = "cli"
+    @Published var agyMode: String = "local"
     @Published var agyModel: String = "Gemini 3.8 Flash"
     @Published var targetPathOverride: String = ""
 
@@ -290,7 +290,7 @@ struct MigrateSheet: View {
                             Text("Antigravity Mode:")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
-                            ForEach([("cli", "CLI"), ("bundle", "Bundle (MD)"), ("api", "API")], id: \.0) { modeId, label in
+                            ForEach([("local", "Native (App)"), ("cli", "CLI (agy)"), ("bundle", "Bundle (MD)"), ("api", "API")], id: \.0) { modeId, label in
                                 let selected = state.agyMode == modeId
                                 Button {
                                     state.agyMode = modeId
@@ -310,7 +310,15 @@ struct MigrateSheet: View {
                             Spacer()
                         }
 
-                        if state.agyMode != "bundle" {
+                        if state.agyMode == "local" {
+                            Text("Writes directly into ~/.gemini/antigravity (conversations, annotations & summaries). Restart Antigravity if open so its sidebar reloads the imported chat.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        } else if state.agyMode == "bundle" {
+                            Text("Bundle saves Markdown files only (~/.gemini/antigravity/imported_chats). Use Native (App) or CLI to open chats inside Antigravity.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        } else {
                             HStack(spacing: 8) {
                                 Text("Model:")
                                     .font(.system(size: 12))
@@ -326,10 +334,6 @@ struct MigrateSheet: View {
                                     .controlSize(.small)
                                 }
                             }
-                        } else {
-                            Text("Bundle saves Markdown files only (~/.gemini/antigravity/imported_chats). Use CLI to create a conversation inside Antigravity.")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -427,7 +431,7 @@ struct MigrateSheet: View {
                 includeTools: state.includeTools,
                 includeReasoning: state.includeReasoning,
                 agyMode: state.agyMode,
-                model: state.targetHarness == "antigravity" && state.agyMode != "bundle" ? state.agyModel : nil,
+                model: state.targetHarness == "antigravity" && (state.agyMode == "cli" || state.agyMode == "api") ? state.agyModel : nil,
                 targetPath: state.targetPathOverride
             )
             if !state.dryRun {
