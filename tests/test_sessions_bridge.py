@@ -419,13 +419,28 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertTrue(cs_db.exists())
             self.assertIn('title:"Cross-harness migration test"', pbtxt.read_text(encoding="utf-8"))
 
-            # Verify DB contents
+            # Verify DB contents & Antigravity initialization (user_version == 1, distinct tid, WAL-ready)
             c1 = sqlite3.connect(str(conv_db))
+            user_ver = c1.execute("PRAGMA user_version").fetchone()[0]
+            self.assertEqual(user_ver, 1)
             meta_row = c1.execute("SELECT cascade_id, trajectory_type, source FROM trajectory_meta").fetchone()
             self.assertEqual(meta_row, (cid, 4, 1))
+            traj_id = c1.execute("SELECT trajectory_id FROM trajectory_meta").fetchone()[0]
+            self.assertNotEqual(traj_id, cid)
             step_rows = c1.execute("SELECT idx, step_type, status FROM steps ORDER BY idx").fetchall()
             self.assertEqual(step_rows, [(0, 14, 3), (1, 15, 3)])
             c1.close()
+
+            # Verify broken user_version == 0 DB auto-repairs even without overwrite=True
+            c_break = sqlite3.connect(str(conv_db))
+            c_break.execute("PRAGMA user_version = 0")
+            c_break.commit()
+            c_break.close()
+            res_repair = ag.import_sessions([sample], ImportOptions(target=ag_root, overwrite=False))
+            self.assertEqual(res_repair[0].status, "overwritten")
+            c_fixed = sqlite3.connect(str(conv_db))
+            self.assertEqual(c_fixed.execute("PRAGMA user_version").fetchone()[0], 1)
+            c_fixed.close()
 
             c2 = sqlite3.connect(str(cs_db))
             sum_row = c2.execute(

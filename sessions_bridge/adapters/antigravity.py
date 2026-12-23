@@ -553,6 +553,25 @@ def _resolve_ag_project_id(
     return "outside-of-project"
 
 
+def _derived_uuid(namespace: str, seed: str) -> str:
+    ns = uuid.uuid5(uuid.NAMESPACE_URL, f"sessions-bridge:{namespace}")
+    return str(uuid.uuid5(ns, str(seed)))
+
+
+def _conv_db_is_initialized(conv_db_path: Path) -> bool:
+    if not conv_db_path.exists():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{conv_db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            ver = conn.execute("PRAGMA user_version").fetchone()
+            return bool(ver and int(ver[0]) >= 1)
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
 def _write_conv_sqlite(
     conv_db_path: Path,
     *,
@@ -563,54 +582,64 @@ def _write_conv_sqlite(
 ) -> None:
     conv_db_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = conv_db_path.with_suffix(".db.tmp")
-    if tmp_path.exists():
-        tmp_path.unlink()
+    for suffix in (".db.tmp", ".db.tmp-wal", ".db.tmp-shm"):
+        p = conv_db_path.with_suffix(suffix)
+        if p.exists():
+            p.unlink()
     conn = sqlite3.connect(str(tmp_path), timeout=30.0)
     try:
         conn.executescript(
             """
-            CREATE TABLE trajectory_meta (
-                trajectory_id text PRIMARY KEY,
-                cascade_id text,
-                trajectory_type integer,
-                source integer
+            PRAGMA journal_mode = DELETE;
+            PRAGMA user_version = 1;
+            CREATE TABLE `trajectory_meta` (
+                `trajectory_id` text,
+                `cascade_id` text,
+                `trajectory_type` integer,
+                `source` integer,
+                PRIMARY KEY (`trajectory_id`)
             );
-            CREATE TABLE trajectory_metadata_blob (
-                id text PRIMARY KEY DEFAULT "main",
-                data blob
+            CREATE TABLE `steps` (
+                `idx` integer,
+                `step_type` integer NOT NULL DEFAULT 0,
+                `status` integer NOT NULL DEFAULT 0,
+                `has_subtrajectory` numeric NOT NULL DEFAULT false,
+                `metadata` blob,
+                `error_details` blob,
+                `permissions` blob,
+                `task_details` blob,
+                `render_info` blob,
+                `step_payload` blob,
+                `step_format` integer NOT NULL DEFAULT 0,
+                PRIMARY KEY (`idx`)
             );
-            CREATE TABLE steps (
-                idx integer PRIMARY KEY,
-                step_type integer NOT NULL DEFAULT 0,
-                status integer NOT NULL DEFAULT 0,
-                has_subtrajectory numeric NOT NULL DEFAULT false,
-                metadata blob,
-                error_details blob,
-                permissions blob,
-                task_details blob,
-                render_info blob,
-                step_payload blob,
-                step_format integer NOT NULL DEFAULT 0
+            CREATE INDEX `idx_steps_status` ON `steps`(`status`);
+            CREATE INDEX `idx_steps_step_type` ON `steps`(`step_type`);
+            CREATE TABLE `gen_metadata` (
+                `idx` integer,
+                `data` blob,
+                `size` integer NOT NULL DEFAULT 0,
+                PRIMARY KEY (`idx`)
             );
-            CREATE TABLE gen_metadata (
-                idx integer PRIMARY KEY,
-                invocation_id text NOT NULL,
-                generator_model text NOT NULL DEFAULT "",
-                payload blob
+            CREATE TABLE `executor_metadata` (
+                `idx` integer,
+                `data` blob,
+                PRIMARY KEY (`idx`)
             );
-            CREATE TABLE executor_metadata (
-                invocation_id text PRIMARY KEY,
-                payload blob
+            CREATE TABLE `parent_references` (
+                `idx` integer,
+                `data` blob,
+                PRIMARY KEY (`idx`)
             );
-            CREATE TABLE parent_references (
-                id integer PRIMARY KEY AUTOINCREMENT,
-                step_idx integer NOT NULL DEFAULT 0,
-                parent_type integer NOT NULL DEFAULT 0,
-                payload blob
+            CREATE TABLE `trajectory_metadata_blob` (
+                `id` text DEFAULT "main",
+                `data` blob,
+                PRIMARY KEY (`id`)
             );
-            CREATE TABLE battle_mode_infos (
-                battle_id text PRIMARY KEY,
-                payload blob
+            CREATE TABLE `battle_mode_infos` (
+                `idx` integer,
+                `data` blob,
+                PRIMARY KEY (`idx`)
             );
             """
         )
@@ -630,6 +659,10 @@ def _write_conv_sqlite(
         conn.commit()
     finally:
         conn.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{conv_db_path}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()
     os.replace(tmp_path, conv_db_path)
 
 
@@ -646,10 +679,11 @@ def _import_session_to_local_store(
     cid = prep.target_id
     conv_db_path = ag_root / "conversations" / f"{cid}.db"
     existed_on_disk = conv_db_path.exists()
-    # Treat conversations missing from agyhub_summaries_proto.pb as repairable on overwrite;
-    # otherwise respect normal skip_existing semantics when already imported completely.
+    db_ok = _conv_db_is_initialized(conv_db_path) if existed_on_disk else False
+    # Treat conversations missing from agyhub_summaries_proto.pb or uninitialized DBs (user_version == 0)
+    # as automatically repairable; otherwise respect normal skip_existing semantics.
     in_pb = (cid in pb_entries) if pb_entries is not None else True
-    existed = existed_on_disk and in_pb
+    existed = existed_on_disk and db_ok and in_pb
     if existed and not options.overwrite:
         return "skipped_existing", cid, str(conv_db_path), 0, None
 
@@ -657,8 +691,8 @@ def _import_session_to_local_store(
     if options.dry_run:
         return "dry_run", cid, str(conv_db_path), len(kept), None
 
-    tid = deterministic_uuid("antigravity-traj", cid)
-    inv_uuid = deterministic_uuid("antigravity-inv", cid)
+    tid = _derived_uuid("antigravity-traj", cid)
+    inv_uuid = _derived_uuid("antigravity-inv", cid)
     file_uri = _cwd_to_file_uri(prep.cwd)
     project_id = _resolve_ag_project_id(summaries_conn, file_uri, options.project_id)
 
@@ -862,6 +896,7 @@ def _import_session_to_local_store(
                     (cid,),
                 )
                 proj_label = Path(prep.cwd).name if prep.cwd else ""
+                u_ns = int(u_sec) * 1_000_000_000 + int(u_nanos)
                 summaries_conn.execute(
                     """
                     INSERT INTO conversations_fts (
@@ -871,7 +906,7 @@ def _import_session_to_local_store(
                         title, workspace, project, user_body, agent_body
                     ) VALUES (?, -1, 0, 0, ?, ?, ?, 0, '', '', ?, '', ?, '', '')
                     """,
-                    (cid, u_sql, len(step_rows), u_sql, title, proj_label),
+                    (cid, u_ns, len(step_rows), u_ns, title, proj_label),
                 )
                 summaries_conn.execute(
                     """
@@ -880,13 +915,11 @@ def _import_session_to_local_store(
                         last_modified_time, step_count, last_step_created_at, archived,
                         user_step_byte_offsets, agent_step_byte_offsets,
                         title, workspace, project, user_body, agent_body
-                    ) VALUES (?, 0, 0, ?, ?, 0, ?, 0, '', '', '', '', '', ?, ?)
+                    ) VALUES (?, 0, 0, ?, 0, 0, 0, 0, '', '', '', '', '', ?, ?)
                     """,
                     (
                         cid,
                         max(0, len(step_rows) - 1),
-                        u_sql,
-                        u_sql,
                         "\n".join(user_bodies),
                         "\n".join(agent_bodies),
                     ),
