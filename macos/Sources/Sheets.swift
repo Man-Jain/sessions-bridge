@@ -187,11 +187,54 @@ final class MigrateSheetState: ObservableObject {
     @Published var includeReasoning: Bool = false
     @Published var agyMode: String = "local"
     @Published var agyModel: String = "Gemini 3.8 Flash"
+    @Published var t3Provider: String = ""
     @Published var targetPathOverride: String = ""
+    @Published var runningAppName: String?
 
     @Published var isRunning: Bool = false
     @Published var importResponse: ImportResponse?
     @Published var errorMsg: String?
+
+    func refreshRunningAppStatus(for harness: String) {
+        let apps = NSWorkspace.shared.runningApplications
+        if harness == "antigravity" && agyMode == "local" {
+            if let found = apps.first(where: {
+                ($0.localizedName ?? "").localizedCaseInsensitiveContains("Antigravity")
+                    || ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains("antigravity")
+            }) {
+                runningAppName = found.localizedName ?? "Antigravity"
+                return
+            }
+        } else if harness == "t3" {
+            if let found = apps.first(where: {
+                ($0.localizedName ?? "").localizedCaseInsensitiveContains("T3 Code")
+                    || ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains("t3")
+            }) {
+                runningAppName = found.localizedName ?? "T3 Code"
+                return
+            }
+        }
+        runningAppName = nil
+    }
+
+    func quitTargetApp() {
+        let apps = NSWorkspace.shared.runningApplications
+        for app in apps {
+            let name = app.localizedName ?? ""
+            let bid = app.bundleIdentifier ?? ""
+            let matchesAgy = targetHarness == "antigravity"
+                && (name.localizedCaseInsensitiveContains("Antigravity") || bid.localizedCaseInsensitiveContains("antigravity"))
+            let matchesT3 = targetHarness == "t3"
+                && (name.localizedCaseInsensitiveContains("T3 Code") || bid.localizedCaseInsensitiveContains("t3"))
+            if matchesAgy || matchesT3 {
+                app.terminate()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            self.refreshRunningAppStatus(for: self.targetHarness)
+        }
+    }
 }
 
 struct MigrateSheet: View {
@@ -284,6 +327,32 @@ struct MigrateSheet: View {
                 }
                 .font(.system(size: 12))
 
+                if state.targetHarness == "t3" {
+                    HStack(spacing: 8) {
+                        Text("T3 Provider:")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        ForEach([("", "Auto"), ("codex", "Codex"), ("claudeAgent", "Claude Code"), ("antigravity", "Antigravity")], id: \.0) { pid, label in
+                            let selected = state.t3Provider == pid
+                            Button {
+                                state.t3Provider = pid
+                            } label: {
+                                Text(label)
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(selected ? Color.indigo : Color.primary.opacity(0.06))
+                                    )
+                                    .foregroundStyle(selected ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer()
+                    }
+                }
+
                 if state.targetHarness == "antigravity" {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
@@ -311,7 +380,7 @@ struct MigrateSheet: View {
                         }
 
                         if state.agyMode == "local" {
-                            Text("Writes directly into ~/.gemini/antigravity (conversations, annotations & summaries). Restart Antigravity if open so its sidebar reloads the imported chat.")
+                            Text("Writes directly into ~/.gemini/antigravity (conversations, annotations, SQLite & agyhub_summaries_proto.pb).")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         } else if state.agyMode == "bundle" {
@@ -341,9 +410,29 @@ struct MigrateSheet: View {
                 TextField("Optional target path / SQLite DB override", text: $state.targetPathOverride)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11.5))
+
+                if let appName = state.runningAppName, state.targetPathOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("\(appName) is currently running. Quit it before importing so it refreshes cleanly and does not overwrite the sidebar index.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button("Quit \(appName)") {
+                            state.quitTargetApp()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.orange.opacity(0.14)))
+                }
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.04)))
+            .onAppear { state.refreshRunningAppStatus(for: state.targetHarness) }
+            .onChange(of: state.targetHarness) { next in state.refreshRunningAppStatus(for: next) }
+            .onChange(of: state.agyMode) { _ in state.refreshRunningAppStatus(for: state.targetHarness) }
 
             if let errorMsg = state.errorMsg {
                 Text(errorMsg)
@@ -432,8 +521,10 @@ struct MigrateSheet: View {
                 includeReasoning: state.includeReasoning,
                 agyMode: state.agyMode,
                 model: state.targetHarness == "antigravity" && (state.agyMode == "cli" || state.agyMode == "api") ? state.agyModel : nil,
+                t3Provider: state.t3Provider.isEmpty ? nil : state.t3Provider,
                 targetPath: state.targetPathOverride
             )
+            state.refreshRunningAppStatus(for: state.targetHarness)
             if !state.dryRun {
                 await vm.loadHarnesses()
             }

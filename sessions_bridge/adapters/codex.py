@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
+from ..import_pipeline import atomic_write_text, prepare_sessions_for_target
 from ..model import (
     ChatMessage,
     Session,
@@ -26,10 +27,8 @@ from .base import (
     ImportOptions,
     ImportResult,
     LoadOptions,
-    deterministic_uuid,
     filter_sessions,
     find_binary,
-    trim_messages,
 )
 
 try:
@@ -515,18 +514,16 @@ class CodexAdapter(HarnessAdapter):
         for f in existing_files:
             existing_by_sid.setdefault(_guess_session_id_from_filename(f), []).append(f)
 
+        prepared = prepare_sessions_for_target(sessions, self.name, options)
         results: list[ImportResult] = []
         index_entries_to_append: list[dict] = []
         db_rows_to_upsert: list[dict] = []
 
-        for s in sessions:
-            target_sid = deterministic_uuid(f"codex:{s.source_harness}", s.session_id)
-            kept, _ = trim_messages(s.messages, options.max_messages)
-            if not kept:
-                continue
-
-            created_at = normalize_iso_timestamp(s.created_at) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            updated_at = normalize_iso_timestamp(s.updated_at) or created_at
+        for prep in prepared:
+            target_sid = prep.target_id
+            kept = prep.messages
+            created_at = prep.created_at
+            updated_at = prep.updated_at
             dt_prefix = created_at[:10]
             y, m, d = (dt_prefix.split("-") + ["01", "01", "01"])[:3]
             ts_slug = created_at[:19].replace(":", "-")
@@ -537,10 +534,10 @@ class CodexAdapter(HarnessAdapter):
                 results.append(
                     ImportResult(
                         target_harness=self.name,
-                        source_harness=s.source_harness,
-                        session_id=s.session_id,
+                        source_harness=prep.source_harness,
+                        session_id=prep.session_id,
                         target_id=target_sid,
-                        title=s.title,
+                        title=prep.title,
                         status="skipped_existing",
                         message_count=len(kept),
                         detail=str(existing[0]),
@@ -552,10 +549,10 @@ class CodexAdapter(HarnessAdapter):
                 results.append(
                     ImportResult(
                         target_harness=self.name,
-                        source_harness=s.source_harness,
-                        session_id=s.session_id,
+                        source_harness=prep.source_harness,
+                        session_id=prep.session_id,
                         target_id=target_sid,
-                        title=s.title,
+                        title=prep.title,
                         status="dry_run",
                         message_count=len(kept),
                         detail=str(rollout_path),
@@ -569,8 +566,8 @@ class CodexAdapter(HarnessAdapter):
                         old_p.unlink()
 
             rollout_path.parent.mkdir(parents=True, exist_ok=True)
-            model_name = options.model or s.model or "gpt-5.4"
-            cwd = s.cwd or str(Path.home())
+            model_name = prep.target_model
+            cwd = prep.cwd
             records: list[dict] = []
             next_ordinal = 0
 
@@ -599,7 +596,7 @@ class CodexAdapter(HarnessAdapter):
                     "source": "vscode",
                     "thread_source": "user",
                     "model_provider": "openai",
-                    "imported_from": s.source_harness,
+                    "imported_from": prep.source_harness,
                 },
             )
 
@@ -644,7 +641,7 @@ class CodexAdapter(HarnessAdapter):
                 )
 
             for msg in kept:
-                msg_ts = normalize_iso_timestamp(msg.timestamp) or updated_at
+                msg_ts = msg.timestamp or updated_at
                 if msg.role == "user" or current_turn_id is None:
                     start_turn(msg_ts)
 
@@ -722,14 +719,15 @@ class CodexAdapter(HarnessAdapter):
                     },
                 )
 
-            with open(rollout_path, "w", encoding="utf-8") as fh:
-                for rec in records:
-                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            atomic_write_text(
+                rollout_path,
+                "\n".join(json.dumps(rec, ensure_ascii=False) for rec in records) + "\n",
+            )
 
             index_entries_to_append.append(
                 {
                     "id": target_sid,
-                    "thread_name": s.title,
+                    "thread_name": prep.title,
                     "updated_at": updated_at,
                 }
             )
@@ -740,7 +738,7 @@ class CodexAdapter(HarnessAdapter):
                     "created_at": _iso_to_epoch(created_at),
                     "updated_at": _iso_to_epoch(updated_at),
                     "cwd": cwd,
-                    "title": s.title,
+                    "title": prep.title,
                     "model": model_name,
                     "first_user_message": first_user[:4000],
                 }
@@ -749,10 +747,10 @@ class CodexAdapter(HarnessAdapter):
             results.append(
                 ImportResult(
                     target_harness=self.name,
-                    source_harness=s.source_harness,
-                    session_id=s.session_id,
+                    source_harness=prep.source_harness,
+                    session_id=prep.session_id,
                     target_id=target_sid,
-                    title=s.title,
+                    title=prep.title,
                     status="overwritten" if existing else "imported",
                     message_count=len(kept),
                     detail=str(rollout_path),

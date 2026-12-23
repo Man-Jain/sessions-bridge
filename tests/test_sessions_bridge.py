@@ -480,6 +480,269 @@ class SessionsBridgeTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
                 self.assertIn(cid, proc.stdout)
 
+    def test_standardized_import_pipeline_models_timestamps_and_cleaning(self) -> None:
+        from sessions_bridge.import_pipeline import prepare_session_for_target
+
+        messy = Session(
+            session_id="opencode-weird-1",
+            source_harness="opencode",
+            title="",
+            created_at="",
+            updated_at="",
+            cwd="/tmp/proj/../proj",
+            model="big-pickle",
+            messages=[
+                ChatMessage(
+                    role="user",
+                    text="<environment_context>skip</environment_context>\n<user_query>First prompt</user_query>",
+                    raw_text="First prompt",
+                    timestamp="2026-12-23T12:00:05Z",
+                ),
+                ChatMessage(
+                    role="assistant",
+                    text="Sure, checking now.",
+                    raw_text="Sure, checking now.",
+                    timestamp="2026-12-23T12:00:01Z",  # out-of-order earlier timestamp
+                ),
+                ChatMessage(
+                    role="user",
+                    text="Follow up",
+                    raw_text="Follow up",
+                    timestamp="",  # missing timestamp
+                ),
+            ],
+        )
+
+        # Target = t3 maps foreign model ("big-pickle") -> valid codex manifest model
+        p_t3 = prepare_session_for_target(messy, "t3", ImportOptions())
+        assert p_t3 is not None
+        self.assertEqual(p_t3.target_id, "import:opencode:opencode-weird-1")
+        self.assertEqual(p_t3.target_driver, "codex")
+        self.assertIn("gpt-", p_t3.target_model)
+        self.assertEqual(p_t3.cwd, "/tmp/proj")
+        self.assertEqual(p_t3.messages[0].text, "First prompt")
+        # Timestamps strictly monotonic
+        self.assertLess(p_t3.messages[0].timestamp, p_t3.messages[1].timestamp)
+        self.assertLess(p_t3.messages[1].timestamp, p_t3.messages[2].timestamp)
+
+        # Target = t3 with explicit claudeAgent / antigravity providers
+        p_t3_cl = prepare_session_for_target(messy, "t3", ImportOptions(t3_provider="claudeAgent"))
+        assert p_t3_cl is not None
+        self.assertTrue(p_t3_cl.target_model.startswith("claude-"))
+        p_t3_ag = prepare_session_for_target(messy, "t3", ImportOptions(t3_provider="antigravity"))
+        assert p_t3_ag is not None
+        self.assertTrue(p_t3_ag.target_model.startswith("gemini-"))
+
+        # Target = claude / codex / antigravity map foreign models appropriately
+        p_cl = prepare_session_for_target(messy, "claude", ImportOptions())
+        p_cdx = prepare_session_for_target(messy, "codex", ImportOptions())
+        p_ag = prepare_session_for_target(messy, "antigravity", ImportOptions())
+        assert p_cl and p_cdx and p_ag
+        self.assertTrue(p_cl.target_model.startswith("claude-"))
+        self.assertTrue(p_cdx.target_model.startswith("gpt-"))
+        self.assertTrue("gemini" in p_ag.target_model.lower())
+
+    def test_antigravity_agyhub_summaries_pb_upsert_and_tombstone_removal(self) -> None:
+        from sessions_bridge.adapters.antigravity import (
+            _pb_extract_first_string_payload,
+            _pb_field_bytes,
+            _pb_field_str,
+            _pb_read_fields,
+            _pb_timestamp,
+        )
+
+        ag = get_adapter("antigravity")
+        sample = _sample_session(source_harness="opencode", sid="oc-ag-pb-1")
+        with tempfile.TemporaryDirectory() as tmp:
+            ag_root = Path(tmp) / "antigravity"
+            ag_root.mkdir(parents=True)
+            pb_path = ag_root / "agyhub_summaries_proto.pb"
+
+            from sessions_bridge.import_pipeline import compute_target_id
+            expected_cid = compute_target_id("antigravity", sample)
+
+            # Seed existing pb with another active entry + deleted tombstone for expected_cid
+            other_entry = _pb_field_bytes(1, _pb_field_str(1, "keep-other-cid") + _pb_field_bytes(2, b"\x0a\x05Other"))
+            tombstone = _pb_field_bytes(2, _pb_field_str(1, expected_cid) + _pb_field_bytes(2, _pb_timestamp(1000, 0)))
+            pb_path.write_bytes(other_entry + tombstone)
+
+            res = ag.import_sessions([sample], ImportOptions(target=ag_root, backup=False))
+            self.assertEqual(res[0].status, "imported")
+            self.assertEqual(res[0].target_id, expected_cid)
+
+            fields = _pb_read_fields(pb_path.read_bytes())
+            active_cids = [
+                _pb_extract_first_string_payload(chunk)
+                for fn, wt, chunk in fields
+                if fn == 1 and wt == 2
+            ]
+            tombstone_cids = [
+                _pb_extract_first_string_payload(chunk)
+                for fn, wt, chunk in fields
+                if fn == 2 and wt == 2
+            ]
+            self.assertIn("keep-other-cid", active_cids)
+            self.assertIn(expected_cid, active_cids)
+            self.assertNotIn(expected_cid, tombstone_cids)
+
+            # Re-import with overwrite updates in place without duplicating field 1 entry
+            res2 = ag.import_sessions([sample], ImportOptions(target=ag_root, overwrite=True, backup=False))
+            self.assertEqual(res2[0].status, "overwritten")
+            fields2 = _pb_read_fields(pb_path.read_bytes())
+            active_cids2 = [
+                _pb_extract_first_string_payload(chunk)
+                for fn, wt, chunk in fields2
+                if fn == 1 and wt == 2
+            ]
+            self.assertEqual(active_cids2.count(expected_cid), 1)
+
+            # Verify missing pb entry auto-repairs even without overwrite=True
+            pb_path.write_bytes(other_entry)
+            res3 = ag.import_sessions([sample], ImportOptions(target=ag_root, overwrite=False, backup=False))
+            self.assertEqual(res3[0].status, "overwritten")
+            fields3 = _pb_read_fields(pb_path.read_bytes())
+            active_cids3 = [
+                _pb_extract_first_string_payload(chunk)
+                for fn, wt, chunk in fields3
+                if fn == 1 and wt == 2
+            ]
+            self.assertIn(expected_cid, active_cids3)
+
+    def test_t3_v1_import_continuation_and_visibility_contract(self) -> None:
+        real_t3 = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+        if not real_t3.exists():
+            self.skipTest("~/.t3/userdata/statev2.sqlite not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tmp_t3 = root / "statev2.sqlite"
+            src = sqlite3.connect(f"file:{real_t3}?mode=ro", uri=True)
+            dst = sqlite3.connect(str(tmp_t3))
+            src.backup(dst)
+            dst.close()
+            src.close()
+
+            samples = [
+                _sample_session(source_harness="codex", sid="cdx-t3-fix-1"),
+                Session(
+                    session_id="oc-t3-fix-1",
+                    source_harness="opencode",
+                    title="OpenCode -> T3 test",
+                    created_at="2026-12-23T10:00:00Z",
+                    updated_at="2026-12-23T10:05:00Z",
+                    cwd="/tmp",
+                    model="big-pickle",
+                    messages=[
+                        ChatMessage(role="user", text="Hi", raw_text="Hi", timestamp="2026-12-23T10:00:00Z"),
+                        ChatMessage(role="assistant", text="Hello", raw_text="Hello", timestamp="2026-12-23T10:00:05Z"),
+                    ],
+                ),
+            ]
+            t3 = get_adapter("t3")
+            res = t3.import_sessions(samples, ImportOptions(target=tmp_t3, backup=False, overwrite=True))
+            self.assertEqual([r.status for r in res], ["imported", "imported"])
+
+            conn = sqlite3.connect(str(tmp_t3))
+            try:
+                for r in res:
+                    tid = r.target_id
+                    row = conn.execute(
+                        "SELECT default_provider, active_provider_thread_id, deleted_at, payload_json "
+                        "FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()
+                    self.assertIsNotNone(row)
+                    driver, active_pt, deleted_at, pjson = row
+                    self.assertEqual(driver, "codex")
+                    self.assertIsNone(active_pt)
+                    self.assertIsNone(deleted_at)
+                    payload = json.loads(pjson)
+                    self.assertEqual(payload["historyOrigin"], "v1_import")
+                    self.assertIsNone(payload["activeProviderThreadId"])
+                    self.assertIsNone(payload["settledOverride"])
+                    self.assertIsNone(payload["settledAt"])
+                    self.assertIsNone(payload["unsettledAt"])
+                    self.assertEqual(payload["pullRequests"], [])
+                    self.assertIsNone(payload["titleRegeneration"])
+                    self.assertFalse(payload["titleRenamed"])
+                    self.assertNotEqual(payload["modelSelection"]["model"], "big-pickle")
+
+                    pt_count = conn.execute(
+                        "SELECT count(*) FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()[0]
+                    rt_count = conn.execute(
+                        "SELECT count(*) FROM provider_session_runtime WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()[0]
+                    self.assertEqual(pt_count, 0)
+                    self.assertEqual(rt_count, 0)
+
+                    ti_count = conn.execute(
+                        "SELECT item_count FROM orchestration_v2_projection_turn_item_counts WHERE thread_id = ? AND run_key = ''",
+                        (tid,),
+                    ).fetchone()[0]
+                    th_count = conn.execute(
+                        "SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()[0]
+                    self.assertEqual(ti_count, 2)
+                    self.assertEqual(th_count, 2)
+
+                    ev_types = [
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT event_type FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ? ORDER BY stream_version",
+                            (tid,),
+                        ).fetchall()
+                    ]
+                    self.assertIn("thread.created", ev_types)
+                    self.assertIn("message.updated", ev_types)
+                    self.assertIn("turn-item.updated", ev_types)
+
+                # Overwrite again cleanly deletes & recreates events without unique constraint errors
+                res2 = t3.import_sessions(samples, ImportOptions(target=tmp_t3, backup=False, overwrite=True))
+                self.assertEqual([r.status for r in res2], ["overwritten", "overwritten"])
+            finally:
+                conn.close()
+
+    def test_full_cross_harness_matrix_every_source_to_every_target(self) -> None:
+        sources = ("codex", "claude", "antigravity", "t3", "cursor", "opencode", "exports")
+        targets = ("codex", "claude", "antigravity", "cursor", "opencode")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for src in sources:
+                sess = _sample_session(source_harness=src, sid=f"mat-{src}-01")
+                for tgt in targets:
+                    tdir = root / f"{src}_to_{tgt}"
+                    adapter = get_adapter(tgt)
+                    res = adapter.import_sessions([sess], ImportOptions(target=tdir, backup=False))
+                    self.assertEqual(len(res), 1, f"{src}->{tgt}")
+                    self.assertEqual(res[0].status, "imported", f"{src}->{tgt}: {res[0].error}")
+                    self.assertEqual(res[0].message_count, 2, f"{src}->{tgt}")
+
+                    load_src = tdir / "projects" if tgt == "claude" else (tdir / "sessions" if tgt == "codex" else tdir)
+                    loaded = adapter.load_sessions(LoadOptions(source=load_src))
+                    self.assertGreaterEqual(len(loaded), 1, f"roundtrip {src}->{tgt}")
+
+            real_t3 = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+            if real_t3.exists():
+                tmp_t3 = root / "matrix_statev2.sqlite"
+                src_conn = sqlite3.connect(f"file:{real_t3}?mode=ro", uri=True)
+                dst_conn = sqlite3.connect(str(tmp_t3))
+                src_conn.backup(dst_conn)
+                dst_conn.close()
+                src_conn.close()
+                t3_adapter = get_adapter("t3")
+                for src in sources:
+                    sess = _sample_session(source_harness=src, sid=f"mat-{src}-t3")
+                    res = t3_adapter.import_sessions([sess], ImportOptions(target=tmp_t3, backup=False, overwrite=True))
+                    self.assertEqual(len(res), 1, f"{src}->t3")
+                    self.assertIn(res[0].status, ("imported", "overwritten"), f"{src}->t3: {res[0].error}")
+                    loaded_t3 = t3_adapter.load_sessions(LoadOptions(source=tmp_t3, session_filter=f"mat-{src}-t3"))
+                    self.assertEqual(len(loaded_t3), 1, f"roundtrip {src}->t3")
+
 
 if __name__ == "__main__":
     unittest.main()

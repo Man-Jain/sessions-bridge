@@ -8,6 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from ..import_pipeline import (
+    PreparedSession,
+    is_app_process_running,
+    prepare_sessions_for_target,
+)
 from ..model import (
     ChatMessage,
     Session,
@@ -25,15 +30,10 @@ from .base import (
     LoadOptions,
     filter_sessions,
     find_binary,
-    trim_messages,
 )
 
 
 DEFAULT_T3_DB = Path.home() / ".t3" / "userdata" / "statev2.sqlite"
-UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
 
 
 def backup_sqlite_db(db_path: Path, backup_dir: Optional[Path] = None) -> Path:
@@ -111,12 +111,33 @@ def _delete_existing_thread(conn: sqlite3.Connection, thread_id: str) -> None:
         "orchestration_v2_projection_thread_item_counts",
         "orchestration_v2_projection_turn_items",
         "orchestration_v2_projection_messages",
+        "orchestration_v2_projection_context_handoffs",
+        "orchestration_v2_projection_nodes",
+        "orchestration_v2_projection_run_attempts",
+        "orchestration_v2_projection_runs",
+        "orchestration_v2_projection_provider_sessions",
         "orchestration_v2_projection_provider_threads",
+        "orchestration_v2_projection_attachments",
         "orchestration_v2_projection_threads",
+        "orchestration_v2_events",
         "provider_session_runtime",
     ]
+    existing_tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
     for tbl in tables_with_thread_id:
-        conn.execute(f'DELETE FROM "{tbl}" WHERE thread_id = ?', (thread_id,))
+        if tbl in existing_tables:
+            conn.execute(f'DELETE FROM "{tbl}" WHERE thread_id = ?', (thread_id,))
+    if "orchestration_v2_projection_context_transfers" in existing_tables:
+        conn.execute(
+            "DELETE FROM orchestration_v2_projection_context_transfers WHERE source_thread_id = ? OR target_thread_id = ?",
+            (thread_id, thread_id),
+        )
+    if "orchestration_events" in existing_tables:
+        conn.execute(
+            "DELETE FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?",
+            (thread_id,),
+        )
 
 
 def _format_message_text(msg: ChatMessage) -> str:
@@ -130,20 +151,50 @@ def _format_message_text(msg: ChatMessage) -> str:
     return "\n\n".join(parts).strip()
 
 
-def _resolve_t3_provider(session: Session, explicit_provider: Optional[str]) -> tuple[str, Optional[str]]:
-    if explicit_provider:
-        return explicit_provider, explicit_provider
-    if session.source_harness == "antigravity":
-        return "antigravity", "antigravity"
-    if session.source_harness == "claude":
-        return "claudeAgent", "claudeAgent"
-    return "codex", "codex"
+def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+    )
 
 
-def _make_t3_thread_id(session: Session) -> str:
-    if session.source_harness == "t3":
-        return session.session_id
-    return f"import:{session.source_harness}:{session.session_id}"
+def _append_orchestration_event(
+    conn: sqlite3.Connection,
+    *,
+    event_id: str,
+    thread_id: str,
+    stream_version: int,
+    event_type: str,
+    occurred_at: str,
+    actor_kind: str,
+    payload: dict,
+    provider_instance_id: Optional[str] = None,
+) -> Optional[int]:
+    if not _has_table(conn, "orchestration_events"):
+        return None
+    meta = {"providerInstanceId": provider_instance_id} if provider_instance_id else {}
+    cur = conn.execute(
+        """
+        INSERT OR REPLACE INTO orchestration_events (
+            event_id, aggregate_kind, stream_id, stream_version, event_type,
+            occurred_at, command_id, causation_event_id, correlation_id,
+            actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (?, 'thread', ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, 2)
+        """,
+        (
+            event_id,
+            thread_id,
+            stream_version,
+            event_type,
+            occurred_at,
+            actor_kind,
+            json.dumps(payload, ensure_ascii=False),
+            json.dumps(meta, ensure_ascii=False),
+        ),
+    )
+    return cur.lastrowid
 
 
 class T3Adapter(HarnessAdapter):
@@ -337,29 +388,40 @@ class T3Adapter(HarnessAdapter):
         if not db_path.exists():
             raise FileNotFoundError(f"T3 database not found: {db_path}")
 
+        prepared: list[PreparedSession] = prepare_sessions_for_target(
+            sessions,
+            self.name,
+            options,
+            allow_empty_fallback=False,
+        )
+        t3_running = (
+            db_path.resolve() == DEFAULT_T3_DB.resolve()
+            and is_app_process_running(("T3 Code",))
+        )
+        running_note = " (restart T3 Code to refresh sidebar)" if t3_running else ""
+
         if options.dry_run:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
             try:
                 results: list[ImportResult] = []
-                for s in sessions:
-                    thread_id = _make_t3_thread_id(s)
+                for prep in prepared:
+                    thread_id = prep.target_id
                     exists = conn.execute(
                         "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?",
                         (thread_id,),
                     ).fetchone()
-                    pid = _resolve_project_id(conn, s.cwd, options.project_id)
-                    kept, _ = trim_messages(s.messages, options.max_messages)
+                    pid = _resolve_project_id(conn, prep.cwd, options.project_id)
                     status = "skipped_existing" if (exists and not options.overwrite) else "dry_run"
                     results.append(
                         ImportResult(
                             target_harness=self.name,
-                            source_harness=s.source_harness,
-                            session_id=s.session_id,
+                            source_harness=prep.source_harness,
+                            session_id=prep.session_id,
                             target_id=thread_id,
-                            title=s.title,
+                            title=prep.title,
                             status=status,
-                            message_count=len(kept),
-                            detail=f"project={pid}",
+                            message_count=len(prep.messages),
+                            detail=f"project={pid}, provider={prep.target_driver}/{prep.target_model}",
                         )
                     )
                 return results
@@ -371,29 +433,35 @@ class T3Adapter(HarnessAdapter):
 
         conn = sqlite3.connect(str(db_path), timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 10000")
-        results = []
+        results: list[ImportResult] = []
 
         try:
             with conn:
-                for s in sessions:
-                    thread_id = _make_t3_thread_id(s)
+                has_metadata_table = _has_table(conn, "orchestration_v2_projection_metadata")
+                has_events_table = _has_table(conn, "orchestration_events")
+                max_event_seq = 0
+                if has_events_table:
+                    row_seq = conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events").fetchone()
+                    max_event_seq = int(row_seq[0] or 0) if row_seq else 0
+
+                for prep in prepared:
+                    thread_id = prep.target_id
                     exists = conn.execute(
                         "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?",
                         (thread_id,),
                     ).fetchone()
-                    pid = _resolve_project_id(conn, s.cwd, options.project_id)
-                    kept, dropped = trim_messages(s.messages, options.max_messages)
+                    pid = _resolve_project_id(conn, prep.cwd, options.project_id)
 
                     if exists and not options.overwrite:
                         results.append(
                             ImportResult(
                                 target_harness=self.name,
-                                source_harness=s.source_harness,
-                                session_id=s.session_id,
+                                source_harness=prep.source_harness,
+                                session_id=prep.session_id,
                                 target_id=thread_id,
-                                title=s.title,
+                                title=prep.title,
                                 status="skipped_existing",
-                                message_count=len(kept),
+                                message_count=len(prep.messages),
                                 detail=f"project={pid}",
                             )
                         )
@@ -402,36 +470,27 @@ class T3Adapter(HarnessAdapter):
                     if exists and options.overwrite:
                         _delete_existing_thread(conn, thread_id)
 
-                    if not kept:
-                        continue
-
-                    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-                    created_at = normalize_iso_timestamp(s.created_at) or now_iso
-                    updated_at = normalize_iso_timestamp(s.updated_at) or created_at
-                    driver, provider_inst = _resolve_t3_provider(s, options.t3_provider)
-                    model_name = options.model or s.model or (
-                        "gemini-4-hydrogen" if driver == "antigravity" else "gpt-5.4"
-                    )
-                    is_codex_uuid = s.source_harness == "codex" and bool(UUID_RE.match(s.session_id))
-                    provider_thread_id = (
-                        f"provider-thread:provider:{driver}:provider-instance:{provider_inst}:native-thread:{s.session_id}"
-                    )
+                    created_at = prep.created_at
+                    updated_at = prep.updated_at
+                    driver = prep.target_driver
+                    provider_inst = prep.target_provider_id or driver
+                    model_name = prep.target_model
+                    worktree_path = prep.cwd if (prep.cwd and os.path.isdir(prep.cwd)) else None
 
                     thread_payload = {
                         "createdBy": "system",
                         "creationSource": "server",
                         "id": thread_id,
                         "projectId": pid,
-                        "title": s.title,
+                        "title": prep.title,
                         "providerInstanceId": provider_inst,
                         "modelSelection": {"instanceId": provider_inst, "model": model_name},
                         "runtimeMode": "full-access",
                         "interactionMode": "default",
                         "branch": None,
-                        "worktreePath": None,
-                        "linkedPullRequest": None,
-                        "branchPullRequest": None,
-                        "activeProviderThreadId": provider_thread_id,
+                        "worktreePath": worktree_path,
+                        "pullRequests": [],
+                        "activeProviderThreadId": None,
                         "historyOrigin": "v1_import",
                         "lineage": {
                             "parentThreadId": None,
@@ -442,8 +501,8 @@ class T3Adapter(HarnessAdapter):
                         "createdAt": created_at,
                         "updatedAt": updated_at,
                         "archivedAt": None,
-                        "settledOverride": "settled",
-                        "settledAt": updated_at,
+                        "settledOverride": None,
+                        "settledAt": None,
                         "unsettledAt": None,
                         "snoozedUntil": None,
                         "snoozedAt": None,
@@ -451,6 +510,8 @@ class T3Adapter(HarnessAdapter):
                         "pinOrderKey": None,
                         "activeOrderKey": None,
                         "lastVisitedAt": None,
+                        "titleRegeneration": None,
+                        "titleRenamed": False,
                         "deletedAt": None,
                     }
 
@@ -460,14 +521,13 @@ class T3Adapter(HarnessAdapter):
                             thread_id, project_id, title, default_provider, runtime_mode,
                             interaction_mode, active_provider_thread_id, created_at, updated_at,
                             archived_at, deleted_at, payload_json, provider_instance_id, fork_run_ids_json
-                        ) VALUES (?, ?, ?, ?, 'full-access', 'default', ?, ?, ?, NULL, NULL, ?, ?, NULL)
+                        ) VALUES (?, ?, ?, ?, 'full-access', 'default', NULL, ?, ?, NULL, NULL, ?, ?, NULL)
                         """,
                         (
                             thread_id,
                             pid,
-                            s.title,
+                            prep.title,
                             driver,
-                            provider_thread_id,
                             created_at,
                             updated_at,
                             json.dumps(thread_payload, ensure_ascii=False),
@@ -475,54 +535,24 @@ class T3Adapter(HarnessAdapter):
                         ),
                     )
 
-                    provider_thread_payload = {
-                        "id": provider_thread_id,
-                        "driver": driver,
-                        "providerInstanceId": provider_inst,
-                        "providerSessionId": None,
-                        "appThreadId": thread_id,
-                        "ownerNodeId": None,
-                        "nativeThreadRef": (
-                            {"driver": "codex", "nativeId": s.session_id, "strength": "strong"}
-                            if is_codex_uuid
-                            else None
-                        ),
-                        "nativeConversationHeadRef": None,
-                        "status": "idle",
-                        "firstRunOrdinal": None,
-                        "lastRunOrdinal": None,
-                        "handoffIds": [],
-                        "forkedFrom": None,
-                        "pendingBackgroundTasks": [],
-                        "contextUsage": None,
-                        "nativeMetadata": None,
-                        "goal": None,
-                        "createdAt": created_at,
-                        "updatedAt": updated_at,
-                    }
-
-                    conn.execute(
-                        """
-                        INSERT INTO orchestration_v2_projection_provider_threads (
-                            provider_thread_id, thread_id, owner_node_id, provider,
-                            provider_session_id, status, first_run_ordinal, last_run_ordinal,
-                            updated_at, payload_json, driver, provider_instance_id
-                        ) VALUES (?, ?, NULL, ?, NULL, 'idle', NULL, NULL, ?, ?, ?, ?)
-                        """,
-                        (
-                            provider_thread_id,
-                            thread_id,
-                            driver,
-                            updated_at,
-                            json.dumps(provider_thread_payload, ensure_ascii=False),
-                            driver,
-                            provider_inst,
-                        ),
+                    stream_ver = 0
+                    seq = _append_orchestration_event(
+                        conn,
+                        event_id=f"sessions-bridge:thread:{thread_id}:created",
+                        thread_id=thread_id,
+                        stream_version=stream_ver,
+                        event_type="thread.created",
+                        occurred_at=created_at,
+                        actor_kind="server",
+                        payload=thread_payload,
+                        provider_instance_id=provider_inst,
                     )
+                    if seq:
+                        max_event_seq = max(max_event_seq, seq)
+                    stream_ver += 1
 
                     ordinal = 0
-
-                    if dropped > 0:
+                    if prep.dropped_count > 0:
                         ordinal += 1
                         notice_id = f"agent-session-import:v2:history-truncated:{thread_id}"
                         notice_payload = {
@@ -542,7 +572,7 @@ class T3Adapter(HarnessAdapter):
                             "updatedAt": created_at,
                             "type": "system_notice",
                             "message": (
-                                f"{dropped} earlier messages were not imported. "
+                                f"{prep.dropped_count} earlier messages were not imported. "
                                 "This thread keeps the first user message and the most recent history."
                             ),
                         }
@@ -563,9 +593,22 @@ class T3Adapter(HarnessAdapter):
                             """,
                             (thread_id, notice_id, ordinal),
                         )
+                        seq = _append_orchestration_event(
+                            conn,
+                            event_id=f"sessions-bridge:turn-item:{notice_id}",
+                            thread_id=thread_id,
+                            stream_version=stream_ver,
+                            event_type="turn-item.updated",
+                            occurred_at=created_at,
+                            actor_kind="server",
+                            payload=notice_payload,
+                        )
+                        if seq:
+                            max_event_seq = max(max_event_seq, seq)
+                        stream_ver += 1
 
-                    for idx, msg in enumerate(kept):
-                        msg_ts = normalize_iso_timestamp(msg.timestamp) or updated_at
+                    for idx, msg in enumerate(prep.messages):
+                        msg_ts = msg.timestamp or updated_at
                         msg_id = f"{thread_id}:{idx:06d}"
                         text = _format_message_text(msg)
                         created_by = "user" if msg.role == "user" else "agent"
@@ -593,6 +636,19 @@ class T3Adapter(HarnessAdapter):
                             """,
                             (msg_id, thread_id, msg.role, msg_ts, msg_ts, json.dumps(msg_payload, ensure_ascii=False)),
                         )
+                        seq = _append_orchestration_event(
+                            conn,
+                            event_id=f"sessions-bridge:message:{msg_id}",
+                            thread_id=thread_id,
+                            stream_version=stream_ver,
+                            event_type="message.updated",
+                            occurred_at=msg_ts,
+                            actor_kind="server",
+                            payload=msg_payload,
+                        )
+                        if seq:
+                            max_event_seq = max(max_event_seq, seq)
+                        stream_ver += 1
 
                         ordinal += 1
                         item_id = f"agent-session-import:v2:turn-item:{thread_id}:{idx:06d}"
@@ -660,52 +716,42 @@ class T3Adapter(HarnessAdapter):
                             """,
                             (thread_id, item_id, ordinal),
                         )
-
-                    imported_transcripts = [
-                        {
-                            "provider": s.source_harness,
-                            "providerInstanceId": provider_inst,
-                            "providerSessionId": s.session_id,
-                            "filePath": sf.file_path,
-                            "size": sf.size,
-                            "mtimeMs": sf.mtime_ms,
-                        }
-                        for sf in s.source_files
-                    ]
-                    runtime_payload = {
-                        "cwd": s.cwd or None,
-                        "importedTranscripts": imported_transcripts,
-                    }
-                    resume_cursor = {"threadId": s.session_id} if is_codex_uuid else None
-                    conn.execute(
-                        """
-                        INSERT INTO provider_session_runtime (
-                            thread_id, provider_name, adapter_key, runtime_mode, status,
-                            last_seen_at, resume_cursor_json, runtime_payload_json, provider_instance_id
-                        ) VALUES (?, ?, ?, 'full-access', 'stopped', ?, ?, ?, ?)
-                        """,
-                        (
-                            thread_id,
-                            driver,
-                            driver,
-                            updated_at,
-                            json.dumps(resume_cursor) if resume_cursor else None,
-                            json.dumps(runtime_payload, ensure_ascii=False),
-                            provider_inst,
-                        ),
-                    )
+                        seq = _append_orchestration_event(
+                            conn,
+                            event_id=f"sessions-bridge:turn-item:{item_id}",
+                            thread_id=thread_id,
+                            stream_version=stream_ver,
+                            event_type="turn-item.updated",
+                            occurred_at=msg_ts,
+                            actor_kind="server",
+                            payload=item_payload,
+                        )
+                        if seq:
+                            max_event_seq = max(max_event_seq, seq)
+                        stream_ver += 1
 
                     results.append(
                         ImportResult(
                             target_harness=self.name,
-                            source_harness=s.source_harness,
-                            session_id=s.session_id,
+                            source_harness=prep.source_harness,
+                            session_id=prep.session_id,
                             target_id=thread_id,
-                            title=s.title,
+                            title=prep.title,
                             status="overwritten" if exists else "imported",
-                            message_count=len(kept),
-                            detail=f"project={pid}",
+                            message_count=len(prep.messages),
+                            detail=f"project={pid}, provider={driver}/{model_name}{running_note}",
                         )
+                    )
+
+                if has_metadata_table and max_event_seq > 0:
+                    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                    conn.execute(
+                        """
+                        UPDATE orchestration_v2_projection_metadata
+                        SET last_sequence = MAX(last_sequence, ?), updated_at = ?
+                        WHERE projection_name = 'thread-projections'
+                        """,
+                        (max_event_seq, now_iso),
                     )
         finally:
             conn.close()

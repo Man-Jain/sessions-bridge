@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from ..import_pipeline import prepare_sessions_for_target
 from ..model import (
     ChatMessage,
     Session,
@@ -26,7 +27,6 @@ from .base import (
     deterministic_uuid,
     filter_sessions,
     find_binary,
-    trim_messages,
 )
 
 
@@ -563,6 +563,7 @@ class OpenCodeAdapter(HarnessAdapter):
     def _import_to_sqlite(self, db_path: Path, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:
         results: list[ImportResult] = []
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        prepared = prepare_sessions_for_target(sessions, self.name, options)
 
         existing_ids: set[str] = set()
         if db_path.exists():
@@ -578,18 +579,15 @@ class OpenCodeAdapter(HarnessAdapter):
 
         conn: Optional[sqlite3.Connection] = None
         try:
-            for s in sessions:
-                target_uid = deterministic_uuid(f"opencode:{s.source_harness}", s.session_id)
-                sid = f"ses_{target_uid.replace('-', '')[:24]}"
-                kept, _ = trim_messages(s.messages, options.max_messages)
-                if not kept:
-                    continue
+            for prep in prepared:
+                sid = prep.target_id
+                kept = prep.messages
                 exists = sid in existing_ids
                 if exists and not options.overwrite:
-                    results.append(ImportResult(self.name, s.source_harness, s.session_id, sid, s.title, "skipped_existing", len(kept), str(db_path)))
+                    results.append(ImportResult(self.name, prep.source_harness, prep.session_id, sid, prep.title, "skipped_existing", len(kept), str(db_path)))
                     continue
                 if options.dry_run:
-                    results.append(ImportResult(self.name, s.source_harness, s.session_id, sid, s.title, "dry_run", len(kept), str(db_path)))
+                    results.append(ImportResult(self.name, prep.source_harness, prep.session_id, sid, prep.title, "dry_run", len(kept), str(db_path)))
                     continue
 
                 if conn is None:
@@ -600,7 +598,7 @@ class OpenCodeAdapter(HarnessAdapter):
                     conn.execute("PRAGMA foreign_keys=OFF")
                     conn.executescript(_OPENCODE_MINIMAL_SCHEMA)
 
-                cwd = s.cwd or str(Path.home())
+                cwd = prep.cwd
                 proj_row = conn.execute("SELECT id FROM project WHERE worktree = ? LIMIT 1", (cwd,)).fetchone()
                 if proj_row:
                     proj_id = str(proj_row["id"])
@@ -620,12 +618,12 @@ class OpenCodeAdapter(HarnessAdapter):
                     conn.execute("DELETE FROM event_sequence WHERE aggregate_id = ?", (sid,))
                     conn.execute("DELETE FROM session_v2 WHERE id = ?", (sid,))
 
-                created_ms = _iso_to_ms(s.created_at, now_ms)
-                updated_ms = max(created_ms, _iso_to_ms(s.updated_at, now_ms))
-                model_id = options.model or s.model or "default"
-                provider_id = s.model_provider or "opencode"
+                created_ms = _iso_to_ms(prep.created_at, now_ms)
+                updated_ms = max(created_ms, _iso_to_ms(prep.updated_at, now_ms))
+                model_id = prep.target_model
+                provider_id = prep.target_provider_id or "opencode"
                 model_json = json.dumps({"id": model_id, "providerID": provider_id}, ensure_ascii=False)
-                slug_base = re.sub(r"[^a-z0-9]+", "-", (s.title or "imported").lower()).strip("-")[:20] or "imported"
+                slug_base = re.sub(r"[^a-z0-9]+", "-", (prep.title or "imported").lower()).strip("-")[:20] or "imported"
                 slug = f"{slug_base}-{sid[4:10]}"
 
                 conn.execute(
@@ -639,8 +637,8 @@ class OpenCodeAdapter(HarnessAdapter):
                         proj_id,
                         slug,
                         cwd,
-                        s.title,
-                        s.cli_version or "2.6.7",
+                        prep.title,
+                        prep.source.cli_version or "2.6.7",
                         model_json,
                         created_ms,
                         updated_ms,
@@ -720,10 +718,10 @@ class OpenCodeAdapter(HarnessAdapter):
                 results.append(
                     ImportResult(
                         self.name,
-                        s.source_harness,
-                        s.session_id,
+                        prep.source_harness,
+                        prep.session_id,
                         sid,
-                        s.title,
+                        prep.title,
                         "overwritten" if exists else "imported",
                         len(kept),
                         str(db_path),
@@ -743,21 +741,19 @@ class OpenCodeAdapter(HarnessAdapter):
             return self._import_to_sqlite(db_path, sessions, options)
 
         storage = self._storage_dir(options.target)
+        prepared = prepare_sessions_for_target(sessions, self.name, options)
         results: list[ImportResult] = []
-        for s in sessions:
-            target_uid = deterministic_uuid(f"opencode:{s.source_harness}", s.session_id)
-            sid = f"ses_{target_uid.replace('-', '')[:24]}"
-            kept, _ = trim_messages(s.messages, options.max_messages)
-            if not kept:
-                continue
-            proj_id = hashlib.sha1((s.cwd or str(Path.home())).encode("utf-8")).hexdigest()[:16]
+        for prep in prepared:
+            sid = prep.target_id
+            kept = prep.messages
+            proj_id = hashlib.sha1(prep.cwd.encode("utf-8")).hexdigest()[:16]
             sess_file = storage / "session" / proj_id / f"{sid}.json"
             exists = sess_file.exists()
             if exists and not options.overwrite:
-                results.append(ImportResult(self.name, s.source_harness, s.session_id, sid, s.title, "skipped_existing", len(kept), str(sess_file)))
+                results.append(ImportResult(self.name, prep.source_harness, prep.session_id, sid, prep.title, "skipped_existing", len(kept), str(sess_file)))
                 continue
             if options.dry_run:
-                results.append(ImportResult(self.name, s.source_harness, s.session_id, sid, s.title, "dry_run", len(kept), str(sess_file)))
+                results.append(ImportResult(self.name, prep.source_harness, prep.session_id, sid, prep.title, "dry_run", len(kept), str(sess_file)))
                 continue
 
             now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -767,8 +763,8 @@ class OpenCodeAdapter(HarnessAdapter):
                     {
                         "id": sid,
                         "projectID": proj_id,
-                        "directory": s.cwd or str(Path.home()),
-                        "title": s.title,
+                        "directory": prep.cwd,
+                        "title": prep.title,
                         "time": {"created": now_ms, "updated": now_ms},
                     },
                     indent=2,
@@ -787,7 +783,7 @@ class OpenCodeAdapter(HarnessAdapter):
                             "sessionID": sid,
                             "role": m.role,
                             "time": {"created": now_ms + idx},
-                            "modelID": m.model or options.model or s.model,
+                            "modelID": m.model or prep.target_model,
                         },
                         indent=2,
                         ensure_ascii=False,
@@ -807,10 +803,10 @@ class OpenCodeAdapter(HarnessAdapter):
             results.append(
                 ImportResult(
                     self.name,
-                    s.source_harness,
-                    s.session_id,
+                    prep.source_harness,
+                    prep.session_id,
                     sid,
-                    s.title,
+                    prep.title,
                     "overwritten" if exists else "imported",
                     len(kept),
                     str(sess_file),

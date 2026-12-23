@@ -211,6 +211,7 @@ final class BridgeRunner {
         includeReasoning: Bool,
         agyMode: String,
         model: String?,
+        t3Provider: String?,
         targetPath: String?
     ) async throws -> ImportResponse {
         var args = ["import", "--json", "--to", toHarness, "--max-messages", String(maxMessages)]
@@ -231,6 +232,9 @@ final class BridgeRunner {
         if includeReasoning { args.append("--include-reasoning") }
         if toHarness == "antigravity" {
             args += ["--mode", agyMode]
+        }
+        if let t3Provider, toHarness == "t3", !t3Provider.isEmpty {
+            args += ["--t3-provider", t3Provider]
         }
         if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args += ["--model", model.trimmingCharacters(in: .whitespacesAndNewlines)]

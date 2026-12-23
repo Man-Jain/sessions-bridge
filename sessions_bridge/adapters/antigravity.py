@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import Optional
 
 from ..exporters import export_sessions, render_markdown
+from ..import_pipeline import (
+    PreparedSession,
+    atomic_write_bytes,
+    backup_file,
+    is_app_process_running,
+    prepare_sessions_for_target,
+)
 from ..model import (
     ChatMessage,
     Session,
@@ -33,7 +40,6 @@ from .base import (
     deterministic_uuid,
     filter_sessions,
     find_binary,
-    trim_messages,
 )
 
 
@@ -314,6 +320,107 @@ def _pb_field_str(field_num: int, text: str) -> bytes:
     return _pb_field_bytes(field_num, text.encode("utf-8"))
 
 
+def _pb_read_varint(data: bytes, idx: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while idx < len(data):
+        b = data[idx]
+        idx += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, idx
+        shift += 7
+    raise ValueError("Truncated protobuf varint")
+
+
+def _pb_read_fields(data: bytes) -> list[tuple[int, int, bytes]]:
+    """Parse top-level protobuf fields preserving raw serialized chunks per field."""
+    idx = 0
+    fields: list[tuple[int, int, bytes]] = []
+    n = len(data)
+    while idx < n:
+        start = idx
+        tag, idx = _pb_read_varint(data, idx)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            _, idx = _pb_read_varint(data, idx)
+        elif wire_type == 1:
+            idx += 8
+        elif wire_type == 2:
+            ln, idx = _pb_read_varint(data, idx)
+            idx += ln
+        elif wire_type == 5:
+            idx += 4
+        else:
+            raise ValueError(f"Unsupported protobuf wire type {wire_type}")
+        if idx > n:
+            raise ValueError("Truncated protobuf field")
+        fields.append((field_num, wire_type, data[start:idx]))
+    return fields
+
+
+def _pb_extract_first_string_payload(field_chunk: bytes) -> str:
+    """Given a top-level wire-type-2 field chunk, extract inner field 1 string."""
+    idx = 0
+    _, idx = _pb_read_varint(field_chunk, idx)
+    ln, idx = _pb_read_varint(field_chunk, idx)
+    inner = field_chunk[idx : idx + ln]
+    pos = 0
+    while pos < len(inner):
+        tag, pos = _pb_read_varint(inner, pos)
+        fn = tag >> 3
+        wt = tag & 0x07
+        if wt == 0:
+            _, pos = _pb_read_varint(inner, pos)
+        elif wt == 1:
+            pos += 8
+        elif wt == 2:
+            fln, pos = _pb_read_varint(inner, pos)
+            payload = inner[pos : pos + fln]
+            pos += fln
+            if fn == 1:
+                return payload.decode("utf-8", errors="replace")
+        elif wt == 5:
+            pos += 4
+        else:
+            break
+    return ""
+
+
+def _upsert_agyhub_summaries_pb(
+    ag_root: Path,
+    upserts: dict[str, bytes],
+    *,
+    do_backup: bool = True,
+) -> Path:
+    """Update agyhub_summaries_proto.pb atomically (field 1 map + purge field 2 tombstones)."""
+    pb_path = ag_root / "agyhub_summaries_proto.pb"
+    out_chunks: list[bytes] = []
+
+    if pb_path.exists():
+        if do_backup:
+            backup_file(pb_path)
+        raw = pb_path.read_bytes()
+        if raw:
+            try:
+                for fn, wt, chunk in _pb_read_fields(raw):
+                    if fn in (1, 2) and wt == 2:
+                        entry_cid = _pb_extract_first_string_payload(chunk)
+                        if entry_cid in upserts:
+                            continue
+                    out_chunks.append(chunk)
+            except Exception:
+                out_chunks = []
+
+    for cid, raw_summary in upserts.items():
+        map_entry = _pb_field_str(1, cid) + _pb_field_bytes(2, raw_summary)
+        out_chunks.append(_pb_field_bytes(1, map_entry))
+
+    atomic_write_bytes(pb_path, b"".join(out_chunks))
+    return pb_path
+
+
 def _parse_ts_parts(iso_str: str, fallback_sec: Optional[float] = None) -> tuple[int, int, str, str]:
     dt: Optional[datetime] = None
     raw = (iso_str or "").strip()
@@ -527,43 +634,38 @@ def _write_conv_sqlite(
 
 
 def _import_session_to_local_store(
-    session: Session,
+    prep: PreparedSession,
     *,
     ag_root: Path,
     options: ImportOptions,
     summaries_conn: Optional[sqlite3.Connection],
     summary_cols: set[str],
     has_fts: bool,
-) -> tuple[str, str, str, int]:
-    cid = deterministic_uuid("antigravity", f"{session.source_harness}:{session.session_id}")
+    pb_entries: Optional[set[str]] = None,
+) -> tuple[str, str, str, int, Optional[bytes]]:
+    cid = prep.target_id
     conv_db_path = ag_root / "conversations" / f"{cid}.db"
-    existed = conv_db_path.exists()
+    existed_on_disk = conv_db_path.exists()
+    # Treat conversations missing from agyhub_summaries_proto.pb as repairable on overwrite;
+    # otherwise respect normal skip_existing semantics when already imported completely.
+    in_pb = (cid in pb_entries) if pb_entries is not None else True
+    existed = existed_on_disk and in_pb
     if existed and not options.overwrite:
-        return "skipped_existing", cid, str(conv_db_path), 0
+        return "skipped_existing", cid, str(conv_db_path), 0, None
 
-    kept, _ = trim_messages(session.messages, options.max_messages)
-    if not kept:
-        kept = [
-            ChatMessage(
-                role="user",
-                text="(imported empty session)",
-                raw_text="(imported empty session)",
-                timestamp=session.created_at or session.updated_at,
-            )
-        ]
-
+    kept = prep.messages
     if options.dry_run:
-        return "dry_run", cid, str(conv_db_path), len(kept)
+        return "dry_run", cid, str(conv_db_path), len(kept), None
 
     tid = deterministic_uuid("antigravity-traj", cid)
     inv_uuid = deterministic_uuid("antigravity-inv", cid)
-    file_uri = _cwd_to_file_uri(session.cwd)
+    file_uri = _cwd_to_file_uri(prep.cwd)
     project_id = _resolve_ag_project_id(summaries_conn, file_uri, options.project_id)
 
     base_epoch = time.time()
-    c_sec, c_nanos, _, _ = _parse_ts_parts(session.created_at or (kept[0].timestamp if kept else ""), base_epoch)
+    c_sec, c_nanos, _, _ = _parse_ts_parts(prep.created_at or (kept[0].timestamp if kept else ""), base_epoch)
     u_sec, u_nanos, u_sql, _ = _parse_ts_parts(
-        session.updated_at or (kept[-1].timestamp if kept else ""), float(c_sec + len(kept))
+        prep.updated_at or (kept[-1].timestamp if kept else ""), float(c_sec + len(kept))
     )
 
     ws_info_pb = b""
@@ -672,16 +774,14 @@ def _import_session_to_local_store(
                 "created_at": s_iso,
                 "content": text,
             }
-            if msg.model or session.model:
-                rec["model"] = msg.model or session.model
+            if msg.model or prep.target_model:
+                rec["model"] = msg.model or prep.target_model
             if reasoning_text:
                 rec["thinking"] = reasoning_text
             transcript_rows.append(rec)
 
-    title = re.sub(r"\s+", " ", (session.title or "").strip()) or derive_title(
-        kept, f"Imported {session.source_harness} {session.session_id[:8]}"
-    )
-    preview = title or first_user_preview or f"Imported from {session.source_harness}"
+    title = prep.title
+    preview = title or first_user_preview or f"Imported from {prep.source_harness}"
 
     _write_conv_sqlite(
         conv_db_path,
@@ -761,7 +861,7 @@ def _import_session_to_local_store(
                     "DELETE FROM conversations_fts WHERE conversation_id = ?",
                     (cid,),
                 )
-                proj_label = Path(session.cwd).name if session.cwd else ""
+                proj_label = Path(prep.cwd).name if prep.cwd else ""
                 summaries_conn.execute(
                     """
                     INSERT INTO conversations_fts (
@@ -794,8 +894,8 @@ def _import_session_to_local_store(
             except Exception:
                 pass
 
-    status = "overwritten" if existed else "imported"
-    return status, cid, str(conv_db_path), len(kept)
+    status = "overwritten" if (existed_on_disk or existed) else "imported"
+    return status, cid, str(conv_db_path), len(kept), raw_summary
 
 
 def _create_via_agy_cli(
@@ -945,6 +1045,12 @@ class AntigravityAdapter(HarnessAdapter):
         mode = options.mode or "local"
         bundle_dir = options.target or DEFAULT_AGY_BUNDLE_DIR
         model = options.model or "flash"
+        prepared = prepare_sessions_for_target(
+            sessions,
+            self.name,
+            options,
+            allow_empty_fallback=(mode == "local"),
+        )
         results: list[ImportResult] = []
 
         if mode == "local":
@@ -954,10 +1060,32 @@ class AntigravityAdapter(HarnessAdapter):
             else:
                 ag_root = DEFAULT_AGY_DIR
 
+            ag_running = (
+                ag_root.resolve() == DEFAULT_AGY_DIR.resolve()
+                and is_app_process_running(("Antigravity.app", "language_server_macos"))
+            )
+            running_note = (
+                " [Antigravity is open: Quit Antigravity (Cmd+Q) and re-import with Overwrite if sidebar doesn't show it]"
+                if ag_running
+                else ""
+            )
+
             cs_db_path = ag_root / "conversation_summaries.db"
+            pb_path = ag_root / "agyhub_summaries_proto.pb"
             summaries_conn: Optional[sqlite3.Connection] = None
             summary_cols: set[str] = set()
             has_fts = False
+            pb_entries: Optional[set[str]] = None
+
+            if pb_path.exists():
+                try:
+                    pb_entries = {
+                        _pb_extract_first_string_payload(chunk)
+                        for fn, wt, chunk in _pb_read_fields(pb_path.read_bytes())
+                        if fn == 1 and wt == 2
+                    }
+                except Exception:
+                    pb_entries = None
 
             if not options.dry_run:
                 ag_root.mkdir(parents=True, exist_ok=True)
@@ -979,51 +1107,77 @@ class AntigravityAdapter(HarnessAdapter):
                     ).fetchone()
                 )
 
+            pb_upserts: dict[str, bytes] = {}
             try:
-                for s in sessions:
+                for prep in prepared:
                     try:
-                        status, cid, detail, count = _import_session_to_local_store(
-                            s,
+                        status, cid, detail, count, raw_summary = _import_session_to_local_store(
+                            prep,
                             ag_root=ag_root,
                             options=options,
                             summaries_conn=summaries_conn,
                             summary_cols=summary_cols,
                             has_fts=has_fts,
+                            pb_entries=pb_entries,
                         )
+                        if raw_summary is not None:
+                            pb_upserts[cid] = raw_summary
                         results.append(
                             ImportResult(
                                 target_harness=self.name,
-                                source_harness=s.source_harness,
-                                session_id=s.session_id,
+                                source_harness=prep.source_harness,
+                                session_id=prep.session_id,
                                 target_id=cid,
-                                title=s.title,
+                                title=prep.title,
                                 status=status,
                                 message_count=count,
-                                detail=detail,
+                                detail=f"{detail}{running_note}" if status in ("imported", "overwritten") else detail,
                             )
                         )
                     except Exception as exc:
                         results.append(
                             ImportResult(
                                 target_harness=self.name,
-                                source_harness=s.source_harness,
-                                session_id=s.session_id,
+                                source_harness=prep.source_harness,
+                                session_id=prep.session_id,
                                 target_id="",
-                                title=s.title,
+                                title=prep.title,
                                 status="error",
                                 error=str(exc),
                             )
                         )
                 if summaries_conn is not None:
                     summaries_conn.commit()
+                if pb_upserts and not options.dry_run:
+                    _upsert_agyhub_summaries_pb(ag_root, pb_upserts, do_backup=options.backup)
             finally:
                 if summaries_conn is not None:
                     summaries_conn.close()
             return results
 
+        norm_sessions = [
+            Session(
+                session_id=p.session_id,
+                source_harness=p.source_harness,
+                title=p.title,
+                created_at=p.created_at,
+                updated_at=p.updated_at,
+                cwd=p.cwd,
+                model=p.target_model,
+                model_provider=p.target_provider_id,
+                originator=p.source.originator,
+                cli_version=p.source.cli_version,
+                source_files=p.source.source_files,
+                messages=p.messages,
+                notices=p.source.notices,
+                metadata=p.source.metadata,
+            )
+            for p in prepared
+        ]
+
         if mode == "bundle":
             if options.dry_run:
-                for s in sessions:
+                for s in norm_sessions:
                     results.append(
                         ImportResult(
                             target_harness=self.name,
@@ -1038,8 +1192,8 @@ class AntigravityAdapter(HarnessAdapter):
                     )
                 return results
 
-            exported = export_sessions(sessions, bundle_dir, fmt="md", write_index=True)
-            for s, row in zip(sessions, exported):
+            exported = export_sessions(norm_sessions, bundle_dir, fmt="md", write_index=True)
+            for s, row in zip(norm_sessions, exported):
                 results.append(
                     ImportResult(
                         target_harness=self.name,
@@ -1063,7 +1217,7 @@ class AntigravityAdapter(HarnessAdapter):
                     "ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are required for --mode api "
                     "(or use --mode local / --mode cli / --mode bundle)."
                 )
-            for s in sessions:
+            for s in norm_sessions:
                 if options.dry_run:
                     results.append(
                         ImportResult(
@@ -1118,7 +1272,7 @@ class AntigravityAdapter(HarnessAdapter):
             agy_bin = find_binary("agy") or "agy"
             explicit_model = (options.model or "").strip() or None
             cli_model: Optional[str] = explicit_model or "Gemini 3.8 Flash"
-            for s in sessions:
+            for s in norm_sessions:
                 if options.dry_run:
                     results.append(
                         ImportResult(

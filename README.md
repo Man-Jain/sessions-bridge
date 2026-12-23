@@ -8,8 +8,8 @@ A zero-dependency Python CLI and library to **detect**, **export** (Markdown, Pl
 | --- | --- | --- | --- | --- |
 | **Codex** | `codex` | `.jsonl` & `.jsonl.zst` + `session_index.jsonl` / `state_5.sqlite` | Rollout `.jsonl` + `session_index.jsonl` + `state_5.sqlite` | `~/.codex/sessions` |
 | **Claude Code** | `claude` | `projects/*/*.jsonl` + `sessions-index.json` | `projects/<slug>/<uuid>.jsonl` + `sessions-index.json` | `~/.claude/projects` |
-| **Antigravity (`agy`)** | `antigravity` (`agy`) | `brain/*/transcript.jsonl` + `conversation_summaries.db` | `--mode local` (native `conversations/*.db`, `annotations/*.pbtxt`, `conversation_summaries.db`), `--mode cli` (`agy --app_data_dir antigravity`), `--mode bundle`, `--mode api` | `~/.gemini/antigravity` & `~/.t3/userdata/providers/antigravity/*/antigravity-acp` |
-| **T3 Code** | `t3` | `statev2.sqlite` (`orchestration_v2_*`) | `statev2.sqlite` (`orchestration_v2_*` + FTS5 + `.bak-*` backup) | `~/.t3/userdata/statev2.sqlite` |
+| **Antigravity (`agy`)** | `antigravity` (`agy`) | `brain/*/transcript.jsonl` + `conversation_summaries.db` | `--mode local` (native `conversations/*.db`, `annotations/*.pbtxt`, `conversation_summaries.db`, `agyhub_summaries_proto.pb`), `--mode cli` (`agy --app_data_dir antigravity`), `--mode bundle`, `--mode api` | `~/.gemini/antigravity` & `~/.t3/userdata/providers/antigravity/*/antigravity-acp` |
+| **T3 Code** | `t3` | `statev2.sqlite` (`orchestration_v2_*`) | `statev2.sqlite` (`orchestration_v2_*` + `orchestration_events` + FTS5 + `v1_import` continuation + `.bak-*` backup) | `~/.t3/userdata/statev2.sqlite` |
 | **Grok Build / Cursor** | `cursor` | `~/.grok/agent-host-daemon/sessions/*/session.sqlite` + `projects/*/agent-transcripts/*/*.jsonl` | `~/.grok/agent-host-daemon/sessions` (`session.sqlite` + `sidebar-state.json`) + `agent-transcripts` | `~/.grok/agent-host-daemon/sessions` & `~/.cursor/projects` |
 | **OpenCode** | `opencode` | `opencode.db` (`session_v2`/`session_message`/`session_part` & v1) + `storage/` | `opencode.db` (`session_v2`, `session_message`, `session_part`) + legacy `storage/` | `~/.local/share/opencode/opencode.db` |
 
@@ -43,7 +43,7 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
 # Optional: package a drag-and-drop DMG or install into Applications
-./macos/build_dmg.sh 0.1.5
+./macos/build_dmg.sh 0.1.6
 ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
 
@@ -56,7 +56,7 @@ ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 The built `.app` bundles `sessions_bridge` inside `Contents/Resources` so it runs standalone and provides:
 - Rounded translucent sidebar listing all detected harnesses (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Cursor / Grok Build`, `OpenCode`) + external exported folders.
 - Multi-select session feed with instant search, limit controls, and workspace/model badges.
-- Native transcript inspector with collapsible tool-call and reasoning cards, one-click Copy Markdown, Export sheet, and Cross-Harness Migrate sheet with Dry Run previews.
+- Native transcript inspector with collapsible tool-call and reasoning cards, one-click Copy Markdown, Export sheet, and Cross-Harness Migrate sheet with Dry Run previews, T3 Provider selector, and running-app warnings (quit Antigravity / T3 Code cleanly before importing).
 
 ## Quick Start
 
@@ -156,12 +156,14 @@ python3 sessions_bridge.py import --from-exports ./exported_chats --to claude --
 - **Automatic SQLite backups**: Importing into SQLite-backed stores (`t3`, `codex` `state_5.sqlite`) creates a timestamped online backup (`*.bak-YYYYMMDDTHHMMSSZ`) before writing unless `--no-backup` is passed.
 - **Idempotent by default**: Re-running `import` skips already-imported sessions unless `--overwrite` is set.
 - **Clean transcripts**: Harness-injected wrappers (`<environment_context>`, `<INSTRUCTIONS>`, `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<system-reminder>`, `<user_query>`, etc.) are stripped by default during export and migration.
+- **Standardized cross-harness pipeline**: All target adapters share `import_pipeline.py` for canonical ID mapping, monotonic timestamp normalization, boilerplate stripping, target-valid model mapping (including T3 `model-manifest.json` resolution & `v1_import` handoff), and atomic writes.
 
 ## Project Structure
 
 ```text
 sessions_bridge/
   model.py                # Canonical Session, ChatMessage, ToolEvent, boilerplate stripping
+  import_pipeline.py      # Standardized cross-harness preparation, model mapping & atomic writes
   exporters.py            # Markdown / Plaintext / JSON export + --from-exports re-parser
   cli.py                  # Unified CLI
   adapters/

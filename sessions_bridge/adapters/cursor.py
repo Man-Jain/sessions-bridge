@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from ..import_pipeline import atomic_write_text, prepare_sessions_for_target
 from ..model import (
     ChatMessage,
     Session,
@@ -24,10 +25,8 @@ from .base import (
     ImportOptions,
     ImportResult,
     LoadOptions,
-    deterministic_uuid,
     filter_sessions,
     find_binary,
-    trim_messages,
 )
 
 
@@ -739,14 +738,12 @@ class CursorAdapter(HarnessAdapter):
         projects_dir = target if (is_custom_target and not is_custom_daemon) else DEFAULT_CURSOR_PROJECTS_DIR
         daemon_dir = target if is_custom_daemon else (None if is_custom_target else DEFAULT_GROK_DAEMON_DIR)
 
+        prepared = prepare_sessions_for_target(sessions, self.name, options)
         results: list[ImportResult] = []
-        for s in sessions:
-            target_sid = deterministic_uuid(f"cursor:{s.source_harness}", s.session_id)
-            kept, _ = trim_messages(s.messages, options.max_messages)
-            if not kept:
-                continue
-
-            cwd = s.cwd or str(Path.home())
+        for prep in prepared:
+            target_sid = prep.target_id
+            kept = prep.messages
+            cwd = prep.cwd
             slug = encode_cursor_project_slug(cwd)
             transcript_file = projects_dir / slug / "agent-transcripts" / target_sid / f"{target_sid}.jsonl"
             daemon_db = (daemon_dir / "sessions" / target_sid / "session.sqlite") if daemon_dir else None
@@ -757,10 +754,10 @@ class CursorAdapter(HarnessAdapter):
                 results.append(
                     ImportResult(
                         target_harness=self.name,
-                        source_harness=s.source_harness,
-                        session_id=s.session_id,
+                        source_harness=prep.source_harness,
+                        session_id=prep.session_id,
                         target_id=target_sid,
-                        title=s.title,
+                        title=prep.title,
                         status="skipped_existing",
                         message_count=len(kept),
                         detail=detail,
@@ -773,10 +770,10 @@ class CursorAdapter(HarnessAdapter):
                 results.append(
                     ImportResult(
                         target_harness=self.name,
-                        source_harness=s.source_harness,
-                        session_id=s.session_id,
+                        source_harness=prep.source_harness,
+                        session_id=prep.session_id,
                         target_id=target_sid,
-                        title=s.title,
+                        title=prep.title,
                         status="dry_run",
                         message_count=len(kept),
                         detail=detail,
@@ -784,12 +781,23 @@ class CursorAdapter(HarnessAdapter):
                 )
                 continue
 
+            normalized_session = Session(
+                session_id=prep.session_id,
+                source_harness=prep.source_harness,
+                title=prep.title,
+                created_at=prep.created_at,
+                updated_at=prep.updated_at,
+                cwd=cwd,
+                model=prep.target_model or None,
+                messages=kept,
+            )
+
             # Write Grok Build / Cursor agent-host-daemon session when applicable
             if daemon_dir is not None:
                 written_db = _write_grok_daemon_session(
                     daemon_dir,
                     target_sid,
-                    s,
+                    normalized_session,
                     kept,
                     cwd,
                     register_molten_workspace=(not is_custom_target),
@@ -825,15 +833,15 @@ class CursorAdapter(HarnessAdapter):
                             )
                         )
                 lines.append(json.dumps({"type": "turn_ended", "status": "success"}))
-                transcript_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                atomic_write_text(transcript_file, "\n".join(lines) + "\n")
 
             results.append(
                 ImportResult(
                     target_harness=self.name,
-                    source_harness=s.source_harness,
-                    session_id=s.session_id,
+                    source_harness=prep.source_harness,
+                    session_id=prep.session_id,
                     target_id=target_sid,
-                    title=s.title,
+                    title=prep.title,
                     status="overwritten" if exists else "imported",
                     message_count=len(kept),
                     detail=detail,

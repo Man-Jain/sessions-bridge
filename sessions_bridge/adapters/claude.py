@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from ..import_pipeline import atomic_write_text, prepare_sessions_for_target
 from ..model import (
     ChatMessage,
     Session,
@@ -23,10 +24,8 @@ from .base import (
     ImportOptions,
     ImportResult,
     LoadOptions,
-    deterministic_uuid,
     filter_sessions,
     find_binary,
-    trim_messages,
 )
 
 
@@ -330,15 +329,13 @@ class ClaudeAdapter(HarnessAdapter):
     def import_sessions(self, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:
         claude_home = options.target or DEFAULT_CLAUDE_DIR
         projects_dir = claude_home / "projects"
+        prepared = prepare_sessions_for_target(sessions, self.name, options)
         results: list[ImportResult] = []
 
-        for s in sessions:
-            target_sid = deterministic_uuid(f"claude:{s.source_harness}", s.session_id)
-            kept, _ = trim_messages(s.messages, options.max_messages)
-            if not kept:
-                continue
-
-            cwd = s.cwd or str(Path.home())
+        for prep in prepared:
+            target_sid = prep.target_id
+            kept = prep.messages
+            cwd = prep.cwd
             slug = encode_claude_project_slug(cwd)
             proj_dir = projects_dir / slug
             out_file = proj_dir / f"{target_sid}.jsonl"
@@ -348,10 +345,10 @@ class ClaudeAdapter(HarnessAdapter):
                 results.append(
                     ImportResult(
                         target_harness=self.name,
-                        source_harness=s.source_harness,
-                        session_id=s.session_id,
+                        source_harness=prep.source_harness,
+                        session_id=prep.session_id,
                         target_id=target_sid,
-                        title=s.title,
+                        title=prep.title,
                         status="skipped_existing",
                         message_count=len(kept),
                         detail=str(out_file),
@@ -363,10 +360,10 @@ class ClaudeAdapter(HarnessAdapter):
                 results.append(
                     ImportResult(
                         target_harness=self.name,
-                        source_harness=s.source_harness,
-                        session_id=s.session_id,
+                        source_harness=prep.source_harness,
+                        session_id=prep.session_id,
                         target_id=target_sid,
-                        title=s.title,
+                        title=prep.title,
                         status="dry_run",
                         message_count=len(kept),
                         detail=str(out_file),
@@ -375,9 +372,9 @@ class ClaudeAdapter(HarnessAdapter):
                 continue
 
             proj_dir.mkdir(parents=True, exist_ok=True)
-            created_at = normalize_iso_timestamp(s.created_at) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            updated_at = normalize_iso_timestamp(s.updated_at) or created_at
-            model_name = options.model or s.model or "claude-sonnet-4-5"
+            created_at = prep.created_at
+            updated_at = prep.updated_at
+            model_name = prep.target_model
 
             parent_uuid: Optional[str] = None
             lines: list[str] = []
@@ -385,7 +382,7 @@ class ClaudeAdapter(HarnessAdapter):
 
             for idx, msg in enumerate(kept):
                 msg_uuid = str(uuid.uuid5(uuid.UUID(target_sid), f"msg:{idx}"))
-                msg_ts = normalize_iso_timestamp(msg.timestamp) or updated_at
+                msg_ts = msg.timestamp or updated_at
                 if msg.role == "user" and not first_prompt:
                     first_prompt = msg.text
 
@@ -412,7 +409,7 @@ class ClaudeAdapter(HarnessAdapter):
                     blocks.append({"type": "text", "text": msg.text})
                     message_payload = {
                         "role": "assistant",
-                        "model": msg.model or model_name,
+                        "model": msg.model if (msg.model and msg.model.startswith("claude-")) else model_name,
                         "content": blocks,
                     }
 
@@ -431,7 +428,7 @@ class ClaudeAdapter(HarnessAdapter):
                 lines.append(json.dumps(rec, ensure_ascii=False))
                 parent_uuid = msg_uuid
 
-            out_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            atomic_write_text(out_file, "\n".join(lines) + "\n")
 
             # Update sessions-index.json
             idx_path = proj_dir / "sessions-index.json"
@@ -449,8 +446,8 @@ class ClaudeAdapter(HarnessAdapter):
                     "sessionId": target_sid,
                     "fullPath": str(out_file),
                     "fileMtime": int(out_file.stat().st_mtime * 1000),
-                    "firstPrompt": first_prompt[:200] or s.title,
-                    "summary": s.title,
+                    "firstPrompt": first_prompt[:200] or prep.title,
+                    "summary": prep.title,
                     "messageCount": len(kept),
                     "created": created_at,
                     "modified": updated_at,
@@ -459,15 +456,15 @@ class ClaudeAdapter(HarnessAdapter):
                 }
             )
             idx_data["entries"] = entries
-            idx_path.write_text(json.dumps(idx_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            atomic_write_text(idx_path, json.dumps(idx_data, indent=2, ensure_ascii=False) + "\n")
 
             results.append(
                 ImportResult(
                     target_harness=self.name,
-                    source_harness=s.source_harness,
-                    session_id=s.session_id,
+                    source_harness=prep.source_harness,
+                    session_id=prep.session_id,
                     target_id=target_sid,
-                    title=s.title,
+                    title=prep.title,
                     status="overwritten" if exists else "imported",
                     message_count=len(kept),
                     detail=str(out_file),
