@@ -258,6 +258,14 @@ final class MigrateSheetState: ObservableObject {
                 runningAppName = found.localizedName ?? "T3 Code"
                 return
             }
+        } else if harness == "opencode" {
+            if let found = apps.first(where: {
+                ($0.localizedName ?? "").localizedCaseInsensitiveContains("OpenCode")
+                    || ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains("opencode")
+            }) {
+                runningAppName = found.localizedName ?? "OpenCode"
+                return
+            }
         }
         runningAppName = nil
     }
@@ -271,7 +279,9 @@ final class MigrateSheetState: ObservableObject {
                 && (name.localizedCaseInsensitiveContains("Antigravity") || bid.localizedCaseInsensitiveContains("antigravity"))
             let matchesT3 = targetHarness == "t3"
                 && (name.localizedCaseInsensitiveContains("T3 Code") || bid.localizedCaseInsensitiveContains("t3"))
-            if matchesAgy || matchesT3 {
+            let matchesOC = targetHarness == "opencode"
+                && (name.localizedCaseInsensitiveContains("OpenCode") || bid.localizedCaseInsensitiveContains("opencode"))
+            if matchesAgy || matchesT3 || matchesOC {
                 app.terminate()
             }
         }

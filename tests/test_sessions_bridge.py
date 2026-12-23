@@ -759,5 +759,183 @@ class SessionsBridgeTests(unittest.TestCase):
                     self.assertEqual(len(loaded_t3), 1, f"roundtrip {src}->t3")
 
 
+    def test_opencode_project_resolution_model_mapping_and_cli_compat(self) -> None:
+        import hashlib
+        import os
+        import subprocess
+        from sessions_bridge.adapters.other import _find_opencode_cli, _resolve_opencode_project
+        from sessions_bridge.import_pipeline import resolve_opencode_provider_and_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plain_dir = root / "plain-scratch"
+            plain_dir.mkdir(parents=True)
+            canon_plain = os.path.realpath(str(plain_dir))
+
+            res_plain = _resolve_opencode_project(str(plain_dir))
+            self.assertEqual(res_plain.project_id, hashlib.sha1(f"directory:{canon_plain}".encode("utf-8")).hexdigest())
+            self.assertEqual(res_plain.worktree, canon_plain)
+            self.assertEqual(res_plain.subpath, "")
+            self.assertIsNone(res_plain.vcs)
+
+            # Git repo with origin remote + nested subpath
+            repo_dir = root / "git-repo"
+            sub_dir = repo_dir / "packages" / "app"
+            sub_dir.mkdir(parents=True)
+            canon_repo = os.path.realpath(str(repo_dir))
+            subprocess.run(["git", "-C", str(repo_dir), "init"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "remote", "add", "origin", "https://github.com/Man-Jain/sessions-bridge.git"],
+                check=True,
+                capture_output=True,
+            )
+            res_sub = _resolve_opencode_project(str(sub_dir))
+            self.assertEqual(
+                res_sub.project_id,
+                hashlib.sha1(b"git-remote:github.com/Man-Jain/sessions-bridge").hexdigest(),
+            )
+            self.assertEqual(res_sub.worktree, canon_repo)
+            self.assertEqual(res_sub.directory, os.path.realpath(str(sub_dir)))
+            self.assertEqual(res_sub.subpath, "packages/app")
+            self.assertEqual(res_sub.vcs, "git")
+
+            # Model resolution: antigravity / T3 synthetic slugs map to valid OpenCode provider/model
+            t3_agy_sess = Session(
+                session_id="t3-test-chat-1",
+                source_harness="t3",
+                title="Test chat",
+                created_at="2026-12-23T15:00:00Z",
+                updated_at="2026-12-23T15:01:00Z",
+                cwd=str(plain_dir),
+                model="gemini-4-hydrogen",
+                model_provider="antigravity",
+                messages=[
+                    ChatMessage(role="user", text="hi", raw_text="hi", timestamp="2026-12-23T15:00:00Z"),
+                    ChatMessage(role="assistant", text="Hello! How can I help?", raw_text="Hello! How can I help?", timestamp="2026-12-23T15:00:05Z", reasoning=["Thinking briefly"]),
+                ],
+            )
+            self.assertEqual(
+                resolve_opencode_provider_and_model(t3_agy_sess, ImportOptions(), connected_providers={"opencode"}),
+                ("opencode", "big-pickle"),
+            )
+            # Connected provider preserves compatible model, rejects synthetic T3-only slug
+            cdx_sess = _sample_session(source_harness="codex", sid="cdx-oc-1")
+            self.assertEqual(
+                resolve_opencode_provider_and_model(cdx_sess, ImportOptions(), connected_providers={"opencode", "openai"}),
+                ("openai", "gpt-5.4"),
+            )
+            self.assertEqual(
+                resolve_opencode_provider_and_model(cdx_sess, ImportOptions(), connected_providers={"opencode"}),
+                ("opencode", "big-pickle"),
+            )
+
+            # Seed broken legacy opencode.db row (old wrong hash + antigravity/gemini-4-hydrogen) and verify auto-repair
+            oc_data = root / "oc_data" / "opencode"
+            oc_db = oc_data / "opencode.db"
+            oc = get_adapter("opencode")
+            first_res = oc.import_sessions([t3_agy_sess], ImportOptions(target=oc_db))
+            self.assertEqual(first_res[0].status, "imported")
+            sid = first_res[0].target_id
+
+            wrong_pid = hashlib.sha1(canon_plain.encode("utf-8")).hexdigest()
+            conn = sqlite3.connect(str(oc_db))
+            conn.execute(
+                "INSERT OR IGNORE INTO project (id, worktree, vcs, time_created, time_updated, time_active, sandboxes) VALUES (?, ?, NULL, 1, 1, 1, '[]')",
+                (wrong_pid, canon_plain),
+            )
+            conn.execute(
+                "UPDATE session_v2 SET project_id = ?, model = ? WHERE id = ?",
+                (wrong_pid, json.dumps({"id": "gemini-4-hydrogen", "providerID": "antigravity"}), sid),
+            )
+            conn.commit()
+            conn.close()
+
+            repair_res = oc.import_sessions([t3_agy_sess], ImportOptions(target=oc_db, overwrite=False))
+            self.assertEqual(repair_res[0].status, "overwritten")
+            skip_res = oc.import_sessions([t3_agy_sess], ImportOptions(target=oc_db, overwrite=False))
+            self.assertEqual(skip_res[0].status, "skipped_existing")
+
+            conn = sqlite3.connect(str(oc_db))
+            srow = conn.execute("SELECT project_id, model FROM session_v2 WHERE id = ?", (sid,)).fetchone()
+            self.assertEqual(srow[0], res_plain.project_id)
+            self.assertEqual(json.loads(srow[1]), {"id": "big-pickle", "providerID": "opencode"})
+            orphan_wrong = conn.execute("SELECT COUNT(*) FROM project WHERE id = ?", (wrong_pid,)).fetchone()[0]
+            self.assertEqual(orphan_wrong, 0)
+            conn.close()
+
+            # Also import git subpath session and verify real opencode-cli sees both
+            git_sess = Session(
+                session_id="t3-git-chat-1",
+                source_harness="t3",
+                title="Git Subdir Session",
+                created_at="2026-12-23T15:02:00Z",
+                updated_at="2026-12-23T15:03:00Z",
+                cwd=str(sub_dir),
+                model="gpt-6-luna",
+                model_provider="codex",
+                messages=[
+                    ChatMessage(role="user", text="Check repo", raw_text="Check repo", timestamp="2026-12-23T15:02:00Z"),
+                    ChatMessage(role="assistant", text="Looks clean.", raw_text="Looks clean.", timestamp="2026-12-23T15:02:05Z"),
+                ],
+            )
+            res_git = oc.import_sessions([git_sess], ImportOptions(target=oc_db))
+            self.assertEqual(res_git[0].status, "imported")
+
+            oc_cli = _find_opencode_cli()
+            if oc_cli:
+                env = {
+                    **os.environ,
+                    "HOME": str(root / "oc_home"),
+                    "XDG_DATA_HOME": str(root / "oc_data"),
+                    "XDG_CONFIG_HOME": str(root / "oc_config"),
+                    "XDG_STATE_HOME": str(root / "oc_state"),
+                    "XDG_CACHE_HOME": str(root / "oc_cache"),
+                }
+                for d in ("oc_home", "oc_config", "oc_state", "oc_cache"):
+                    (root / d).mkdir(exist_ok=True)
+                lst = subprocess.run(
+                    [oc_cli, "session", "list", "--standalone", "--format", "json"],
+                    cwd=str(plain_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(lst.returncode, 0, lst.stderr or lst.stdout)
+                listed_plain_ids = {item["id"] for item in json.loads(lst.stdout)}
+                self.assertIn(sid, listed_plain_ids)
+                self.assertNotIn(res_git[0].target_id, listed_plain_ids)
+
+                lst_git = subprocess.run(
+                    [oc_cli, "session", "list", "--standalone", "--format", "json"],
+                    cwd=str(sub_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(lst_git.returncode, 0, lst_git.stderr or lst_git.stdout)
+                listed_git_ids = {item["id"] for item in json.loads(lst_git.stdout)}
+                self.assertIn(res_git[0].target_id, listed_git_ids)
+                self.assertNotIn(sid, listed_git_ids)
+
+                exp = subprocess.run(
+                    [oc_cli, "session", "export", sid, "--standalone"],
+                    cwd=str(plain_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(exp.returncode, 0, exp.stderr or exp.stdout)
+                exported = json.loads(exp.stdout)
+                self.assertEqual(exported["info"]["projectID"], res_plain.project_id)
+                self.assertEqual(exported["info"]["model"], {"id": "big-pickle", "providerID": "opencode", "variant": "default"})
+                chat_msgs = [m for m in exported["messages"] if m.get("type") in ("user", "assistant")]
+                self.assertEqual(len(chat_msgs), 2)
+                self.assertEqual(chat_msgs[0]["text"], "hi")
+                self.assertEqual(chat_msgs[1]["content"][-1]["text"], "Hello! How can I help?")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+import base64
+import dataclasses
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from ..import_pipeline import prepare_sessions_for_target
+from ..import_pipeline import (
+    load_opencode_provider_info,
+    prepare_sessions_for_target,
+    resolve_opencode_provider_and_model,
+)
 from ..model import (
     ChatMessage,
     Session,
@@ -32,6 +43,7 @@ from .base import (
 
 DEFAULT_OPENCODE_DATA_DIR = Path.home() / ".local" / "share" / "opencode"
 DEFAULT_OPENCODE_CONFIG_DIR = Path.home() / ".config" / "opencode"
+DEFAULT_OPENCODE_STATE_DIR = Path.home() / ".local" / "state" / "opencode"
 DEFAULT_OPENCODE_APP = Path("/Applications/OpenCode.app")
 DEFAULT_OPENCODE_RUNE_DIR = Path.home() / "Library" / "Application Support" / "rune-opencode.stable"
 
@@ -52,6 +64,13 @@ CREATE TABLE IF NOT EXISTS project (
     time_archived INTEGER,
     sandboxes TEXT NOT NULL DEFAULT '[]',
     commands TEXT
+);
+CREATE TABLE IF NOT EXISTS worktree (
+    project_id TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    strategy TEXT,
+    time_created INTEGER NOT NULL,
+    PRIMARY KEY (project_id, directory)
 );
 CREATE TABLE IF NOT EXISTS event_sequence (
     aggregate_id TEXT PRIMARY KEY,
@@ -122,7 +141,7 @@ CREATE TABLE IF NOT EXISTS session_part (
 """
 
 
-def _find_opencode_binary() -> Optional[str]:
+def _find_opencode_cli() -> Optional[str]:
     binary = find_binary("opencode")
     if binary:
         return binary
@@ -131,6 +150,13 @@ def _find_opencode_binary() -> Optional[str]:
         for candidate in sorted(cli_root.glob("*/opencode-cli"), reverse=True):
             if candidate.is_file():
                 return str(candidate)
+    return None
+
+
+def _find_opencode_binary() -> Optional[str]:
+    cli = _find_opencode_cli()
+    if cli:
+        return cli
     if (DEFAULT_OPENCODE_APP / "Contents" / "MacOS" / "OpenCode").exists():
         return str(DEFAULT_OPENCODE_APP / "Contents" / "MacOS" / "OpenCode")
     return None
@@ -166,6 +192,220 @@ def _open_ro_sqlite(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+@dataclasses.dataclass
+class _ResolvedOpenCodeProject:
+    project_id: str
+    worktree: str
+    directory: str
+    subpath: str
+    vcs: Optional[str]
+    is_linked_worktree: bool = False
+
+
+def _git_stdout(repo_dir: Path, args: list[str], timeout: float = 3.0) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _normalize_git_remote_for_id(url: str) -> Optional[str]:
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlparse(raw)
+    host: Optional[str] = None
+    path: Optional[str] = None
+    if parsed.scheme and parsed.hostname:
+        if parsed.scheme.lower() == "file":
+            return None
+        host = parsed.hostname
+        path = parsed.path or ""
+    else:
+        m = re.match(r"^(?:[^@/:]+@)?([^/:]+):(.+)$", raw)
+        if m:
+            host = m.group(1)
+            path = m.group(2)
+    if not host or not path:
+        return None
+    cleaned = path.lstrip("/")
+    cleaned = re.sub(r"\.git/?$", "", cleaned).rstrip("/")
+    if not cleaned:
+        return None
+    return f"{host.lower()}/{cleaned}"
+
+
+def _read_opencode_id_override(store_dir: Path) -> Optional[str]:
+    id_file = store_dir / "opencode"
+    if not id_file.is_file():
+        return None
+    try:
+        val = id_file.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        return None
+    if not val or re.search(r"[\x00-\x1f\x7f]", val):
+        return None
+    return val
+
+
+def _canonicalize_cwd(raw_cwd: str) -> str:
+    expanded = os.path.normpath(os.path.expanduser(raw_cwd or str(Path.home())))
+    try:
+        if os.path.exists(expanded):
+            return os.path.realpath(expanded)
+    except Exception:
+        pass
+    # Even if leaf doesn't exist, resolve any symlinked parent prefix (e.g. /var -> /private/var)
+    p = Path(expanded)
+    missing_parts: list[str] = []
+    cur = p
+    while not cur.exists() and cur != cur.parent:
+        missing_parts.append(cur.name)
+        cur = cur.parent
+    if cur.exists():
+        try:
+            base = Path(os.path.realpath(str(cur)))
+            for part in reversed(missing_parts):
+                base = base / part
+            return str(base)
+        except Exception:
+            pass
+    return expanded
+
+
+def _resolve_opencode_project(cwd: str) -> _ResolvedOpenCodeProject:
+    canon = _canonicalize_cwd(cwd)
+    p = Path(canon)
+    git_root: Optional[Path] = None
+    hg_root: Optional[Path] = None
+
+    cur = p
+    while cur != cur.parent:
+        if cur.is_dir() or cur == p:
+            if (cur / ".git").exists():
+                git_root = cur
+                break
+            if (cur / ".hg").is_dir():
+                hg_root = cur
+                break
+        cur = cur.parent
+
+    if git_root is not None:
+        canon_repo = _canonicalize_cwd(str(git_root))
+        git_dir_raw = _git_stdout(git_root, ["rev-parse", "--git-dir"])
+        common_raw = _git_stdout(git_root, ["rev-parse", "--git-common-dir"])
+        if git_dir_raw:
+            gd_path = Path(git_dir_raw) if os.path.isabs(git_dir_raw) else git_root / git_dir_raw
+            git_dir = _canonicalize_cwd(str(gd_path))
+        else:
+            git_dir = _canonicalize_cwd(str(git_root / ".git"))
+        if common_raw:
+            cd_path = Path(common_raw) if os.path.isabs(common_raw) else git_root / common_raw
+            common_dir = _canonicalize_cwd(str(cd_path))
+        else:
+            common_dir = git_dir
+
+        is_linked = git_dir != common_dir
+        main_worktree = canon_repo
+        if is_linked:
+            wt_out = _git_stdout(git_root, ["worktree", "list", "--porcelain"])
+            if wt_out:
+                for line in wt_out.splitlines():
+                    if line.startswith("worktree "):
+                        main_worktree = _canonicalize_cwd(line[len("worktree "):].strip())
+                        break
+
+        proj_id: Optional[str] = None
+        remote_url = _git_stdout(git_root, ["remote", "get-url", "origin"])
+        if remote_url:
+            norm_remote = _normalize_git_remote_for_id(remote_url)
+            if norm_remote:
+                proj_id = hashlib.sha1(f"git-remote:{norm_remote}".encode("utf-8")).hexdigest()
+        if not proj_id:
+            proj_id = _read_opencode_id_override(Path(common_dir))
+        if not proj_id:
+            roots_out = _git_stdout(git_root, ["rev-list", "--max-parents=0", "HEAD"])
+            if roots_out:
+                roots = sorted(r.strip() for r in roots_out.splitlines() if r.strip())
+                if roots:
+                    proj_id = roots[0]
+        if not proj_id:
+            proj_id = hashlib.sha1(f"directory:{main_worktree}".encode("utf-8")).hexdigest()
+
+        subpath = ""
+        if canon != main_worktree:
+            try:
+                rel = os.path.relpath(canon, main_worktree).replace("\\", "/")
+                if rel != "." and not rel.startswith(".."):
+                    subpath = rel
+            except Exception:
+                subpath = ""
+        return _ResolvedOpenCodeProject(
+            project_id=proj_id,
+            worktree=main_worktree,
+            directory=canon,
+            subpath=subpath,
+            vcs="git",
+            is_linked_worktree=is_linked,
+        )
+
+    if hg_root is not None:
+        canon_hg = _canonicalize_cwd(str(hg_root))
+        proj_id = _read_opencode_id_override(hg_root / ".hg")
+        if not proj_id:
+            try:
+                proc = subprocess.run(
+                    ["hg", "log", "-r", "roots(all())", "-T", "{node}\n"],
+                    cwd=str(hg_root),
+                    env={**os.environ, "HGPLAIN": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if proc.returncode == 0:
+                    roots = sorted(r.strip() for r in proc.stdout.splitlines() if r.strip())
+                    if roots:
+                        proj_id = roots[0]
+            except Exception:
+                pass
+        if not proj_id:
+            proj_id = hashlib.sha1(f"directory:{canon_hg}".encode("utf-8")).hexdigest()
+        subpath = ""
+        if canon != canon_hg:
+            try:
+                rel = os.path.relpath(canon, canon_hg).replace("\\", "/")
+                if rel != "." and not rel.startswith(".."):
+                    subpath = rel
+            except Exception:
+                subpath = ""
+        return _ResolvedOpenCodeProject(
+            project_id=proj_id,
+            worktree=canon_hg,
+            directory=canon,
+            subpath=subpath,
+            vcs="hg",
+            is_linked_worktree=False,
+        )
+
+    proj_id = hashlib.sha1(f"directory:{canon}".encode("utf-8")).hexdigest()
+    return _ResolvedOpenCodeProject(
+        project_id=proj_id,
+        worktree=canon,
+        directory=canon,
+        subpath="",
+        vcs=None,
+        is_linked_worktree=False,
+    )
 
 
 class OpenCodeAdapter(HarnessAdapter):
@@ -358,8 +598,15 @@ class OpenCodeAdapter(HarnessAdapter):
                         texts.append(mdata["text"])
                     elif isinstance(mdata.get("content"), list):
                         for item in mdata["content"]:
-                            if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
+                            if not isinstance(item, dict):
+                                continue
+                            itype = item.get("type")
+                            if itype == "text" and item.get("text"):
                                 texts.append(str(item["text"]))
+                            elif itype == "reasoning" and options.include_reasoning and item.get("text"):
+                                rtxt = str(item["text"]).strip()
+                                if rtxt and rtxt not in reasoning_items:
+                                    reasoning_items.append(rtxt)
 
                 raw_body = "\n".join(texts).strip()
                 body = raw_body if options.keep_boilerplate else strip_harness_boilerplate(raw_body, "opencode")
@@ -560,56 +807,342 @@ class OpenCodeAdapter(HarnessAdapter):
 
         return filter_sessions(sessions, options)
 
+    def _discover_live_service(self) -> Optional[tuple[str, str, set[str]]]:
+        svc_file = DEFAULT_OPENCODE_STATE_DIR / "service.json"
+        if not svc_file.exists():
+            return None
+        try:
+            svc = json.loads(svc_file.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return None
+        if not isinstance(svc, dict):
+            return None
+        url = str(svc.get("url") or "").rstrip("/")
+        pw = str(svc.get("password") or "")
+        if not url:
+            return None
+        auth = base64.b64encode(f"opencode:{pw}".encode("utf-8")).decode("ascii")
+        headers = {"Authorization": f"Basic {auth}"}
+        live_connected: set[str] = {"opencode"}
+        try:
+            req = urllib.request.Request(f"{url}/api/provider", headers=headers)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                if resp.status != 200:
+                    return None
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                pdata = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(pdata, list):
+                    for item in pdata:
+                        if isinstance(item, dict) and item.get("id"):
+                            live_connected.add(str(item["id"]).strip().lower())
+            return url, auth, live_connected
+        except Exception:
+            return None
+
+    def _live_import_session(
+        self,
+        *,
+        url: str,
+        auth: str,
+        prep: Any,
+        resolved: _ResolvedOpenCodeProject,
+        provider_id: str,
+        model_id: str,
+        exists: bool,
+        now_ms: int,
+    ) -> bool:
+        headers = {
+            "Authorization": f"Basic {auth}",
+            "Content-Type": "application/json",
+        }
+        sid = prep.target_id
+        if exists:
+            del_req = urllib.request.Request(
+                f"{url}/api/session/{urllib.parse.quote(sid, safe='')}",
+                headers=headers,
+                method="DELETE",
+            )
+            try:
+                urllib.request.urlopen(del_req, timeout=5.0).close()
+            except urllib.error.HTTPError as err:
+                if err.code != 404:
+                    return False
+            except Exception:
+                return False
+
+        created_ms = _iso_to_ms(prep.created_at, now_ms)
+        updated_ms = max(created_ms, _iso_to_ms(prep.updated_at, now_ms))
+        msgs_payload: list[dict[str, Any]] = []
+        for idx, m in enumerate(prep.messages):
+            m_ms = _iso_to_ms(m.timestamp, created_ms + idx)
+            msg_uid = deterministic_uuid(f"opencode-msg:{sid}", f"{idx}:{m.role}")
+            mid = f"msg_{msg_uid.replace('-', '')[:24]}"
+            if m.role == "user":
+                msgs_payload.append(
+                    {
+                        "id": mid,
+                        "type": "user",
+                        "text": m.text,
+                        "time": {"created": m_ms},
+                        "metadata": {
+                            "agent": "build",
+                            "model": {"providerID": provider_id, "modelID": model_id},
+                        },
+                    }
+                )
+            else:
+                content_items: list[dict[str, Any]] = []
+                if m.reasoning:
+                    rtxt = "\n\n".join(m.reasoning).strip()
+                    if rtxt:
+                        content_items.append({"type": "reasoning", "text": rtxt})
+                content_items.append({"type": "text", "text": m.text})
+                msgs_payload.append(
+                    {
+                        "id": mid,
+                        "type": "assistant",
+                        "agent": "build",
+                        "model": {"id": model_id, "providerID": provider_id, "variant": "default"},
+                        "time": {"created": m_ms, "completed": m_ms},
+                        "content": content_items,
+                        "finish": "stop",
+                        "rawFinish": "stop",
+                        "cost": 0,
+                        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                    }
+                )
+
+        body = {
+            "info": {
+                "id": sid,
+                "projectID": resolved.project_id,
+                "agent": "build",
+                "model": {"id": model_id, "providerID": provider_id, "variant": "default"},
+                "cost": 0,
+                "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "outcome": "succeeded",
+                "time": {
+                    "created": created_ms,
+                    "updated": updated_ms,
+                    "busy": created_ms,
+                    "idle": updated_ms,
+                    "viewed": updated_ms,
+                },
+                "title": prep.title,
+                "permissions": [],
+                "location": {"directory": resolved.directory},
+            },
+            "messages": msgs_payload,
+            "location": {"directory": resolved.directory},
+        }
+        req = urllib.request.Request(
+            f"{url}/api/experimental/session/import",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
+
+    def _prune_legacy_wrong_project_rows(self, db_path: Path, resolved: _ResolvedOpenCodeProject) -> None:
+        legacy_hashes = {
+            hashlib.sha1(resolved.worktree.encode("utf-8")).hexdigest(),
+            hashlib.sha1(resolved.directory.encode("utf-8")).hexdigest(),
+        }
+        legacy_hashes.discard(resolved.project_id)
+        if not legacy_hashes or not db_path.exists():
+            return
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                for wrong_id in legacy_hashes:
+                    cnt_row = conn.execute(
+                        "SELECT COUNT(*) FROM session_v2 WHERE project_id = ?",
+                        (wrong_id,),
+                    ).fetchone()
+                    if cnt_row and int(cnt_row[0]) == 0:
+                        conn.execute("DELETE FROM worktree WHERE project_id = ?", (wrong_id,))
+                        conn.execute("DELETE FROM project WHERE id = ?", (wrong_id,))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def _existing_session_needs_repair(
+        self,
+        existing_row: tuple[str, str],
+        expected_project_id: str,
+        connected_providers: set[str],
+        explicit_model: bool = False,
+    ) -> bool:
+        cur_proj_id, cur_model_raw = existing_row
+        if cur_proj_id != expected_project_id:
+            return True
+        cur_model_obj = _json_loads(cur_model_raw, {})
+        if not isinstance(cur_model_obj, dict) or not cur_model_obj.get("id"):
+            return True
+        cur_prov = str(cur_model_obj.get("providerID") or "").strip().lower()
+        cur_mid = str(cur_model_obj.get("id") or "").strip().lower()
+        if cur_prov == "antigravity" or not cur_prov:
+            return True
+        if not explicit_model and cur_prov not in connected_providers:
+            return True
+        if cur_mid.startswith(("gemini-4-", "gpt-6-", "claude-opus-5", "claude-sonnet-5")):
+            return True
+        return False
+
+    def _maybe_bootstrap_opencode_db(self, db_path: Path) -> None:
+        if db_path.exists() or db_path.parent.name != "opencode":
+            return
+        cli = _find_opencode_cli()
+        if not cli:
+            return
+        data_home = db_path.parent.parent
+        state_dir = data_home / ".bootstrap_state"
+        config_dir = data_home / ".bootstrap_config"
+        cache_dir = data_home / ".bootstrap_cache"
+        try:
+            data_home.mkdir(parents=True, exist_ok=True)
+            env = {
+                **os.environ,
+                "XDG_DATA_HOME": str(data_home),
+                "XDG_STATE_HOME": str(state_dir),
+                "XDG_CONFIG_HOME": str(config_dir),
+                "XDG_CACHE_HOME": str(cache_dir),
+            }
+            subprocess.run(
+                [cli, "session", "list", "--standalone", "--format", "json"],
+                cwd=str(data_home),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+        except Exception:
+            pass
+
     def _import_to_sqlite(self, db_path: Path, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:
         results: list[ImportResult] = []
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         prepared = prepare_sessions_for_target(sessions, self.name, options)
 
-        existing_ids: set[str] = set()
+        connected_providers, default_pair = load_opencode_provider_info()
+        is_default_target = db_path == (DEFAULT_OPENCODE_DATA_DIR / "opencode.db") and options.target is None
+        live_svc = self._discover_live_service() if (is_default_target and not options.dry_run) else None
+        if live_svc is not None:
+            connected_providers = connected_providers | live_svc[2]
+
+        existing_rows: dict[str, tuple[str, str]] = {}
         if db_path.exists():
             try:
                 ro = _open_ro_sqlite(db_path)
                 try:
                     if "session_v2" in _table_names(ro):
-                        existing_ids = {str(r[0]) for r in ro.execute("SELECT id FROM session_v2")}
+                        for r in ro.execute("SELECT id, project_id, model FROM session_v2"):
+                            existing_rows[str(r["id"])] = (
+                                str(r["project_id"] or ""),
+                                str(r["model"] or ""),
+                            )
                 finally:
                     ro.close()
             except Exception:
-                existing_ids = set()
+                existing_rows = {}
 
         conn: Optional[sqlite3.Connection] = None
         try:
             for prep in prepared:
                 sid = prep.target_id
                 kept = prep.messages
-                exists = sid in existing_ids
-                if exists and not options.overwrite:
+                resolved = _resolve_opencode_project(prep.cwd)
+                provider_id, model_id = resolve_opencode_provider_and_model(
+                    prep.source,
+                    options,
+                    connected_providers=connected_providers,
+                    default_pair=default_pair,
+                )
+
+                existing = existing_rows.get(sid)
+                exists = existing is not None
+                needs_repair = (
+                    self._existing_session_needs_repair(
+                        existing,
+                        resolved.project_id,
+                        connected_providers,
+                        explicit_model=bool((options.model or "").strip() and (options.model or "").strip().lower() != "default"),
+                    )
+                    if existing is not None
+                    else False
+                )
+
+                if exists and not options.overwrite and not needs_repair:
                     results.append(ImportResult(self.name, prep.source_harness, prep.session_id, sid, prep.title, "skipped_existing", len(kept), str(db_path)))
                     continue
                 if options.dry_run:
                     results.append(ImportResult(self.name, prep.source_harness, prep.session_id, sid, prep.title, "dry_run", len(kept), str(db_path)))
                     continue
 
+                if live_svc is not None and os.path.isdir(resolved.directory):
+                    if self._live_import_session(
+                        url=live_svc[0],
+                        auth=live_svc[1],
+                        prep=prep,
+                        resolved=resolved,
+                        provider_id=provider_id,
+                        model_id=model_id,
+                        exists=exists,
+                        now_ms=now_ms,
+                    ):
+                        self._prune_legacy_wrong_project_rows(db_path, resolved)
+                        existing_rows[sid] = (
+                            resolved.project_id,
+                            json.dumps({"id": model_id, "providerID": provider_id}, ensure_ascii=False),
+                        )
+                        results.append(
+                            ImportResult(
+                                self.name,
+                                prep.source_harness,
+                                prep.session_id,
+                                sid,
+                                prep.title,
+                                "overwritten" if exists else "imported",
+                                len(kept),
+                                str(db_path),
+                            )
+                        )
+                        continue
+
                 if conn is None:
+                    self._maybe_bootstrap_opencode_db(db_path)
+                    db_existed_before_open = db_path.exists()
                     db_path.parent.mkdir(parents=True, exist_ok=True)
                     conn = sqlite3.connect(str(db_path), timeout=10.0)
                     conn.row_factory = sqlite3.Row
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("PRAGMA foreign_keys=OFF")
-                    conn.executescript(_OPENCODE_MINIMAL_SCHEMA)
+                    if not db_existed_before_open or "session_v2" not in _table_names(conn):
+                        conn.executescript(_OPENCODE_MINIMAL_SCHEMA)
 
-                cwd = prep.cwd
-                proj_row = conn.execute("SELECT id FROM project WHERE worktree = ? LIMIT 1", (cwd,)).fetchone()
+                proj_id = resolved.project_id
+                proj_row = conn.execute("SELECT id FROM project WHERE id = ? LIMIT 1", (proj_id,)).fetchone()
                 if proj_row:
-                    proj_id = str(proj_row["id"])
                     conn.execute("UPDATE project SET time_active = MAX(time_active, ?) WHERE id = ?", (now_ms, proj_id))
                 else:
-                    proj_id = hashlib.sha1(cwd.encode("utf-8")).hexdigest()
                     conn.execute(
                         "INSERT OR IGNORE INTO project "
                         "(id, worktree, vcs, name, time_created, time_updated, time_active, sandboxes) "
-                        "VALUES (?, ?, NULL, NULL, ?, ?, ?, '[]')",
-                        (proj_id, cwd, now_ms, now_ms, now_ms),
+                        "VALUES (?, ?, ?, NULL, ?, ?, ?, '[]')",
+                        (proj_id, resolved.worktree, resolved.vcs, now_ms, now_ms, now_ms),
+                    )
+
+                if resolved.vcs is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO worktree (project_id, directory, strategy, time_created) "
+                        "VALUES (?, ?, ?, ?)",
+                        (proj_id, resolved.worktree, "git" if resolved.is_linked_worktree else None, now_ms),
                     )
 
                 if exists:
@@ -620,8 +1153,6 @@ class OpenCodeAdapter(HarnessAdapter):
 
                 created_ms = _iso_to_ms(prep.created_at, now_ms)
                 updated_ms = max(created_ms, _iso_to_ms(prep.updated_at, now_ms))
-                model_id = prep.target_model
-                provider_id = prep.target_provider_id or "opencode"
                 model_json = json.dumps({"id": model_id, "providerID": provider_id}, ensure_ascii=False)
                 slug_base = re.sub(r"[^a-z0-9]+", "-", (prep.title or "imported").lower()).strip("-")[:20] or "imported"
                 slug = f"{slug_base}-{sid[4:10]}"
@@ -631,12 +1162,13 @@ class OpenCodeAdapter(HarnessAdapter):
                     "(id, project_id, slug, directory, path, title, version, permission, agent, model, "
                     "cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, "
                     "time_created, time_updated, time_busy, time_idle, time_viewed, idle_outcome, resume_attempts, doorbell) "
-                    "VALUES (?, ?, ?, ?, '', ?, ?, '[]', 'build', ?, 0.0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, 'succeeded', 0, 0)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'build', ?, 0.0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, 'succeeded', 0, 0)",
                     (
                         sid,
                         proj_id,
                         slug,
-                        cwd,
+                        resolved.directory,
+                        resolved.subpath,
                         prep.title,
                         prep.source.cli_version or "2.6.7",
                         model_json,
@@ -654,7 +1186,7 @@ class OpenCodeAdapter(HarnessAdapter):
                     m_ms = _iso_to_ms(m.timestamp, created_ms + idx)
                     msg_uid = deterministic_uuid(f"opencode-msg:{sid}", f"{idx}:{m.role}")
                     mid = f"msg_{msg_uid.replace('-', '')[:24]}"
-                    msg_model = m.model or model_id
+                    msg_model = model_id
                     if m.role == "user":
                         mdata = {
                             "metadata": {
@@ -714,7 +1246,20 @@ class OpenCodeAdapter(HarnessAdapter):
                     (sid, idle_seq + 1),
                 )
 
-                existing_ids.add(sid)
+                for legacy_hash in (
+                    hashlib.sha1(resolved.worktree.encode("utf-8")).hexdigest(),
+                    hashlib.sha1(resolved.directory.encode("utf-8")).hexdigest(),
+                ):
+                    if legacy_hash != proj_id:
+                        cnt_row = conn.execute(
+                            "SELECT COUNT(*) FROM session_v2 WHERE project_id = ?",
+                            (legacy_hash,),
+                        ).fetchone()
+                        if cnt_row and int(cnt_row[0]) == 0:
+                            conn.execute("DELETE FROM worktree WHERE project_id = ?", (legacy_hash,))
+                            conn.execute("DELETE FROM project WHERE id = ?", (legacy_hash,))
+
+                existing_rows[sid] = (proj_id, model_json)
                 results.append(
                     ImportResult(
                         self.name,

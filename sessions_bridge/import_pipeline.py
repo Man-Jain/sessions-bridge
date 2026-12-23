@@ -15,6 +15,36 @@ from .model import ChatMessage, Session, derive_title, normalize_iso_timestamp, 
 
 
 DEFAULT_T3_MANIFEST = Path.home() / ".t3" / "userdata" / "model-manifest.json"
+DEFAULT_OPENCODE_DATA = Path.home() / ".local" / "share" / "opencode"
+DEFAULT_OPENCODE_CONFIG = Path.home() / ".config" / "opencode"
+
+_OPENCODE_ENV_PROVIDER_MAP = {
+    "OPENAI_API_KEY": "openai",
+    "ANTHROPIC_API_KEY": "anthropic",
+    "GEMINI_API_KEY": "google",
+    "GOOGLE_GENERATIVE_AI_API_KEY": "google",
+    "OPENROUTER_API_KEY": "openrouter",
+    "DEEPSEEK_API_KEY": "deepseek",
+    "XAI_API_KEY": "xai",
+    "GROQ_API_KEY": "groq",
+    "MISTRAL_API_KEY": "mistral",
+}
+
+_T3_INTERNAL_MODEL_PREFIXES = (
+    "gemini-4-",
+    "gemini-3.8-",
+    "gemini-3.7-",
+    "gemini-3.6-",
+    "gemini-pro-agent",
+    "gpt-6-",
+    "gpt-6.",
+    "gpt-5.6-",
+    "gpt-daybreak-",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+    "claude-fable-",
+)
 
 _STATIC_T3_MODELS: dict[str, tuple[str, set[str]]] = {
     "codex": (
@@ -215,6 +245,124 @@ def resolve_t3_provider_and_model(
     return driver, provider_inst, raw_model or default_slug
 
 
+def load_opencode_provider_info(
+    data_dir: Optional[Path] = None,
+    config_dir: Optional[Path] = None,
+) -> tuple[set[str], tuple[str, str]]:
+    connected: set[str] = {"opencode"}
+    default_pair: tuple[str, str] = ("opencode", "big-pickle")
+
+    d_root = data_dir or DEFAULT_OPENCODE_DATA
+    c_root = config_dir or DEFAULT_OPENCODE_CONFIG
+
+    auth_file = d_root / "auth.json"
+    if auth_file.exists():
+        try:
+            raw_auth = json.loads(auth_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_auth, dict):
+                for key, val in raw_auth.items():
+                    if key and val:
+                        connected.add(str(key).strip().lower())
+        except Exception:
+            pass
+
+    for cfg_name in ("opencode.json", "config.json"):
+        cfg_file = c_root / cfg_name
+        if not cfg_file.exists():
+            continue
+        try:
+            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(raw_cfg, dict):
+                continue
+            provs = raw_cfg.get("provider")
+            if isinstance(provs, dict):
+                for pk in provs:
+                    if pk:
+                        connected.add(str(pk).strip().lower())
+            model_spec = raw_cfg.get("model")
+            if isinstance(model_spec, str) and "/" in model_spec:
+                p_id, m_id = model_spec.split("/", 1)
+                p_clean = p_id.strip().lower()
+                m_clean = m_id.strip()
+                if p_clean and m_clean:
+                    default_pair = (p_clean, m_clean)
+        except Exception:
+            pass
+
+    for env_key, prov in _OPENCODE_ENV_PROVIDER_MAP.items():
+        if os.environ.get(env_key):
+            connected.add(prov)
+
+    return connected, default_pair
+
+
+def _is_opencode_incompatible_model_slug(raw_model: str) -> bool:
+    low = (raw_model or "").strip().lower()
+    if not low or low == "default":
+        return True
+    return any(low.startswith(pref) for pref in _T3_INTERNAL_MODEL_PREFIXES)
+
+
+def resolve_opencode_provider_and_model(
+    session: Session,
+    options: ImportOptions,
+    *,
+    connected_providers: Optional[set[str]] = None,
+    default_pair: Optional[tuple[str, str]] = None,
+) -> tuple[str, str]:
+    if connected_providers is None or default_pair is None:
+        loaded_conn, loaded_def = load_opencode_provider_info()
+        if connected_providers is None:
+            connected_providers = loaded_conn
+        if default_pair is None:
+            default_pair = loaded_def
+
+    explicit = (options.model or "").strip()
+    if explicit and explicit.lower() != "default":
+        if "/" in explicit:
+            prov, mod = explicit.split("/", 1)
+            return prov.strip().lower() or "opencode", mod.strip() or default_pair[1]
+        low = explicit.lower()
+        if low.startswith(("gpt-", "o1", "o3", "o4")):
+            return "openai", explicit
+        if low.startswith("claude-"):
+            return "anthropic", explicit
+        if low.startswith("gemini-"):
+            return "google", explicit
+        return "opencode", explicit
+
+    raw_model = (session.model or "").strip()
+    raw_prov = (session.model_provider or "").strip().lower()
+    if raw_prov in ("claudeagent", "claude"):
+        mapped_prov = "anthropic"
+    elif raw_prov == "codex":
+        mapped_prov = "openai"
+    elif raw_prov == "antigravity":
+        mapped_prov = ""
+    elif raw_prov:
+        mapped_prov = raw_prov
+    else:
+        low_m = raw_model.lower()
+        if low_m.startswith(("gpt-", "o1", "o3", "o4")):
+            mapped_prov = "openai"
+        elif low_m.startswith("claude-"):
+            mapped_prov = "anthropic"
+        elif low_m.startswith("gemini-"):
+            mapped_prov = "google"
+        elif low_m == "big-pickle":
+            mapped_prov = "opencode"
+        else:
+            mapped_prov = ""
+
+    if raw_model and not _is_opencode_incompatible_model_slug(raw_model):
+        if mapped_prov and mapped_prov in connected_providers:
+            return mapped_prov, raw_model
+        if raw_model == "big-pickle":
+            return "opencode", "big-pickle"
+
+    return default_pair
+
+
 def resolve_target_model(target_harness: str, session: Session, options: ImportOptions) -> str:
     raw = (options.model or session.model or "").strip()
     low = raw.lower()
@@ -240,7 +388,8 @@ def resolve_target_model(target_harness: str, session: Session, options: ImportO
             return raw
         return "gemini-3.8-flash" if options.mode == "local" else "Gemini 3.8 Flash"
     if target_harness == "opencode":
-        return raw or "default"
+        _, m = resolve_opencode_provider_and_model(session, options)
+        return m
     return raw or ""
 
 
@@ -341,6 +490,7 @@ def prepare_session_for_target(
     *,
     allow_empty_fallback: bool = False,
     t3_catalog: Optional[dict[str, tuple[str, set[str]]]] = None,
+    opencode_info: Optional[tuple[set[str], tuple[str, str]]] = None,
 ) -> Optional[PreparedSession]:
     messages, dropped, created_dt, updated_dt = normalize_chat_messages(
         session,
@@ -361,6 +511,12 @@ def prepare_session_for_target(
         driver, provider_inst, target_model = resolve_t3_provider_and_model(
             session, options, catalog=t3_catalog
         )
+    elif target_harness == "opencode":
+        conn_provs, def_pair = opencode_info if opencode_info is not None else load_opencode_provider_info()
+        provider_inst, target_model = resolve_opencode_provider_and_model(
+            session, options, connected_providers=conn_provs, default_pair=def_pair
+        )
+        driver = "opencode"
     else:
         driver = target_harness
         provider_inst = session.model_provider
@@ -392,6 +548,7 @@ def prepare_sessions_for_target(
     allow_empty_fallback: bool = False,
 ) -> list[PreparedSession]:
     t3_catalog = load_t3_model_catalog() if target_harness == "t3" else None
+    opencode_info = load_opencode_provider_info() if target_harness == "opencode" else None
     out: list[PreparedSession] = []
     for s in sessions:
         prep = prepare_session_for_target(
@@ -400,6 +557,7 @@ def prepare_sessions_for_target(
             options,
             allow_empty_fallback=allow_empty_fallback,
             t3_catalog=t3_catalog,
+            opencode_info=opencode_info,
         )
         if prep is not None:
             out.append(prep)

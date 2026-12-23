@@ -11,7 +11,7 @@ A zero-dependency Python CLI and library to **detect**, **export** (Markdown, Pl
 | **Antigravity (`agy`)** | `antigravity` (`agy`) | `brain/*/transcript.jsonl` + `conversation_summaries.db` | `--mode local` (native `conversations/*.db`, `annotations/*.pbtxt`, `conversation_summaries.db`, `agyhub_summaries_proto.pb`), `--mode cli` (`agy --app_data_dir antigravity`), `--mode bundle`, `--mode api` | `~/.gemini/antigravity` & `~/.t3/userdata/providers/antigravity/*/antigravity-acp` |
 | **T3 Code** | `t3` | `statev2.sqlite` (`orchestration_v2_*`) | `statev2.sqlite` (`orchestration_v2_*` + `orchestration_events` + FTS5 + `v1_import` continuation + `.bak-*` backup) | `~/.t3/userdata/statev2.sqlite` |
 | **Grok Build / Cursor** | `cursor` | `~/.grok/agent-host-daemon/sessions/*/session.sqlite` + `projects/*/agent-transcripts/*/*.jsonl` | `~/.grok/agent-host-daemon/sessions` (`session.sqlite` + `sidebar-state.json`) + `agent-transcripts` | `~/.grok/agent-host-daemon/sessions` & `~/.cursor/projects` |
-| **OpenCode** | `opencode` | `opencode.db` (`session_v2`/`session_message`/`session_part` & v1) + `storage/` | `opencode.db` (`session_v2`, `session_message`, `session_part`) + legacy `storage/` | `~/.local/share/opencode/opencode.db` |
+| **OpenCode** | `opencode` | `opencode.db` (`session_v2`/`session_message`/`session_part` & v1) + `storage/` | `opencode.db` (`session_v2`, `worktree`, `session_message`, `session_part` + live HTTP API sync when running) + legacy `storage/` | `~/.local/share/opencode/opencode.db` |
 
 ## Requirements
 
@@ -43,7 +43,7 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
 # Optional: package a drag-and-drop DMG or install into Applications
-./macos/build_dmg.sh 0.1.8
+./macos/build_dmg.sh 0.1.9
 ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
 
@@ -56,7 +56,7 @@ ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 The built `.app` bundles `sessions_bridge` inside `Contents/Resources` so it runs standalone and provides:
 - Rounded translucent sidebar listing all detected harnesses (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Cursor / Grok Build`, `OpenCode`) + external exported folders.
 - Multi-select session feed with instant search, limit controls, and workspace/model badges.
-- Native transcript inspector with collapsible tool-call and reasoning cards, one-click Copy Markdown, Export sheet, and Cross-Harness Migrate sheet with Dry Run previews, T3 Provider selector, and running-app warnings (quit Antigravity / T3 Code cleanly before importing).
+- Native transcript inspector with collapsible tool-call and reasoning cards, one-click Copy Markdown, Export sheet, and Cross-Harness Migrate sheet with Dry Run previews, T3 Provider selector, and running-app warnings (quit Antigravity / T3 Code / OpenCode cleanly before importing).
 
 ## Quick Start
 
