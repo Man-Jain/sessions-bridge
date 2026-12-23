@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
@@ -571,83 +572,154 @@ class CodexAdapter(HarnessAdapter):
             model_name = options.model or s.model or "gpt-5.4"
             cwd = s.cwd or str(Path.home())
             records: list[dict] = []
-            ordinal = 1
-            records.append(
+            next_ordinal = 0
+
+            def add_rec(rec_ts: str, rec_type: str, payload: dict) -> None:
+                nonlocal next_ordinal
+                records.append(
+                    {
+                        "timestamp": rec_ts,
+                        "ordinal": next_ordinal,
+                        "type": rec_type,
+                        "payload": payload,
+                    }
+                )
+                next_ordinal += 1
+
+            add_rec(
+                created_at,
+                "session_meta",
                 {
+                    "id": target_sid,
+                    "session_id": target_sid,
                     "timestamp": created_at,
-                    "ordinal": str(ordinal),
-                    "type": "session_meta",
-                    "payload": {
-                        "id": target_sid,
-                        "session_id": target_sid,
-                        "timestamp": created_at,
-                        "cwd": cwd,
-                        "model_provider": s.model_provider or "openai",
-                        "originator": "sessions_bridge",
-                        "cli_version": "0.1.0",
-                        "imported_from": s.source_harness,
-                    },
-                }
-            )
-            ordinal += 1
-            records.append(
-                {
-                    "timestamp": created_at,
-                    "ordinal": str(ordinal),
-                    "type": "turn_context",
-                    "payload": {"model": model_name, "cwd": cwd},
-                }
+                    "cwd": cwd,
+                    "originator": "sessions_bridge",
+                    "cli_version": "0.179.0",
+                    "source": "vscode",
+                    "thread_source": "user",
+                    "model_provider": "openai",
+                    "imported_from": s.source_harness,
+                },
             )
 
             first_user = ""
+            turn_idx = 0
+            current_turn_id: Optional[str] = None
+            last_agent_text: Optional[str] = None
+
+            def start_turn(turn_ts: str) -> None:
+                nonlocal turn_idx, current_turn_id, last_agent_text
+                if current_turn_id is not None:
+                    add_rec(
+                        turn_ts,
+                        "event_msg",
+                        {
+                            "type": "task_complete",
+                            "turn_id": current_turn_id,
+                            "last_agent_message": last_agent_text,
+                        },
+                    )
+                turn_idx += 1
+                current_turn_id = str(uuid.uuid5(uuid.UUID(target_sid), f"codex-turn:{turn_idx}"))
+                last_agent_text = None
+                add_rec(
+                    turn_ts,
+                    "event_msg",
+                    {
+                        "type": "task_started",
+                        "turn_id": current_turn_id,
+                        "root_turn_id": current_turn_id,
+                    },
+                )
+                add_rec(
+                    turn_ts,
+                    "turn_context",
+                    {
+                        "turn_id": current_turn_id,
+                        "root_turn_id": current_turn_id,
+                        "cwd": cwd,
+                        "model": model_name,
+                    },
+                )
+
             for msg in kept:
                 msg_ts = normalize_iso_timestamp(msg.timestamp) or updated_at
-                if msg.role == "user" and not first_user:
-                    first_user = msg.text
+                if msg.role == "user" or current_turn_id is None:
+                    start_turn(msg_ts)
+
+                if msg.role == "user":
+                    if not first_user:
+                        first_user = msg.text
+                    if msg.text:
+                        add_rec(
+                            msg_ts,
+                            "event_msg",
+                            {"type": "user_message", "message": msg.text},
+                        )
+                    add_rec(
+                        msg_ts,
+                        "response_item",
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": msg.text}],
+                        },
+                    )
+                    continue
+
                 if msg.tools:
                     for t in msg.tools:
-                        ordinal += 1
+                        tool_ts = normalize_iso_timestamp(t.timestamp) or msg_ts
                         if t.kind == "call":
-                            records.append(
+                            add_rec(
+                                tool_ts,
+                                "response_item",
                                 {
-                                    "timestamp": normalize_iso_timestamp(t.timestamp) or msg_ts,
-                                    "ordinal": str(ordinal),
-                                    "type": "response_item",
-                                    "payload": {
-                                        "type": "function_call",
-                                        "name": t.name,
-                                        "call_id": t.call_id or f"call_{ordinal}",
-                                        "arguments": t.content,
-                                    },
-                                }
+                                    "type": "function_call",
+                                    "name": t.name,
+                                    "call_id": t.call_id or f"call_{next_ordinal}",
+                                    "arguments": t.content,
+                                },
                             )
                         else:
-                            records.append(
+                            add_rec(
+                                tool_ts,
+                                "response_item",
                                 {
-                                    "timestamp": normalize_iso_timestamp(t.timestamp) or msg_ts,
-                                    "ordinal": str(ordinal),
-                                    "type": "response_item",
-                                    "payload": {
-                                        "type": "function_call_output",
-                                        "call_id": t.call_id or f"call_{ordinal}",
-                                        "output": [{"type": "input_text", "text": t.content}],
-                                    },
-                                }
+                                    "type": "function_call_output",
+                                    "call_id": t.call_id or f"call_{next_ordinal}",
+                                    "output": [{"type": "input_text", "text": t.content}],
+                                },
                             )
 
-                ordinal += 1
-                block_type = "input_text" if msg.role == "user" else "output_text"
-                records.append(
+                block_type = "output_text" if msg.role == "assistant" else "input_text"
+                add_rec(
+                    msg_ts,
+                    "response_item",
                     {
-                        "timestamp": msg_ts,
-                        "ordinal": str(ordinal),
-                        "type": "response_item",
-                        "payload": {
-                            "type": "message",
-                            "role": msg.role,
-                            "content": [{"type": block_type, "text": msg.text}],
-                        },
-                    }
+                        "type": "message",
+                        "role": msg.role,
+                        "content": [{"type": block_type, "text": msg.text}],
+                    },
+                )
+                if msg.role == "assistant" and msg.text:
+                    add_rec(
+                        msg_ts,
+                        "event_msg",
+                        {"type": "agent_message", "message": msg.text},
+                    )
+                    last_agent_text = msg.text
+
+            if current_turn_id is not None:
+                add_rec(
+                    updated_at,
+                    "event_msg",
+                    {
+                        "type": "task_complete",
+                        "turn_id": current_turn_id,
+                        "last_agent_message": last_agent_text,
+                    },
                 )
 
             with open(rollout_path, "w", encoding="utf-8") as fh:
@@ -709,15 +781,19 @@ class CodexAdapter(HarnessAdapter):
                                 cwd, title, sandbox_policy, approval_mode, tokens_used, has_user_event,
                                 archived, cli_version, first_user_message, model, created_at_ms, updated_at_ms,
                                 preview, recency_at, recency_at_ms, originator
-                            ) VALUES (?, ?, ?, ?, 'cli', 'openai', ?, ?, '{"type":"disabled"}', 'never', 0, 1, 0, '0.1.0', ?, ?, ?, ?, ?, ?, ?, 'sessions_bridge')
+                            ) VALUES (?, ?, ?, ?, 'vscode', 'openai', ?, ?, '{"type":"disabled"}', 'never', 0, 1, 0, '0.179.0', ?, ?, ?, ?, ?, ?, ?, 'sessions_bridge')
                             ON CONFLICT(id) DO UPDATE SET
                                 rollout_path = excluded.rollout_path,
                                 updated_at = excluded.updated_at,
+                                source = excluded.source,
+                                model_provider = excluded.model_provider,
                                 cwd = excluded.cwd,
                                 title = excluded.title,
+                                cli_version = excluded.cli_version,
                                 first_user_message = excluded.first_user_message,
                                 model = excluded.model,
                                 updated_at_ms = excluded.updated_at_ms,
+                                preview = excluded.preview,
                                 recency_at = excluded.recency_at,
                                 recency_at_ms = excluded.recency_at_ms
                             """,

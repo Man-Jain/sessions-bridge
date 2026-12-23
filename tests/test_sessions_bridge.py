@@ -120,6 +120,59 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertEqual(loaded_cdx[0].source_harness, "codex")
             self.assertEqual(len(loaded_cdx[0].messages), 2)
 
+            # Verify rollout JSONL uses integer ordinals and turn lifecycle events
+            rollout_file = Path(res_cdx[0].detail)
+            rollout_lines = [json.loads(line) for line in rollout_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual([r["ordinal"] for r in rollout_lines], list(range(len(rollout_lines))))
+            self.assertIsInstance(rollout_lines[0]["ordinal"], int)
+            self.assertEqual(rollout_lines[0]["payload"]["model_provider"], "openai")
+            ev_types = [r["payload"].get("type") for r in rollout_lines if r["type"] == "event_msg"]
+            self.assertEqual(ev_types, ["task_started", "user_message", "agent_message", "task_complete"])
+
+            # Verify with live codex app-server if installed
+            import shutil, subprocess, time, os
+            if shutil.which("codex"):
+                proc = subprocess.Popen(
+                    ["codex", "app-server", "--listen", "stdio://"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env={**os.environ, "CODEX_HOME": str(codex_dir)},
+                    text=True,
+                )
+                try:
+                    def _send(obj: dict) -> None:
+                        assert proc.stdin is not None
+                        proc.stdin.write(json.dumps(obj) + "\n")
+                        proc.stdin.flush()
+
+                    _send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "test", "version": "0.1"}}})
+                    assert proc.stdout is not None
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line or '"id":1' in line:
+                            break
+                    _send({"jsonrpc": "2.0", "method": "initialized"})
+                    _send({"jsonrpc": "2.0", "id": 2, "method": "thread/read", "params": {"threadId": res_cdx[0].target_id, "includeTurns": True}})
+                    _send({"jsonrpc": "2.0", "id": 3, "method": "thread/resume", "params": {"threadId": res_cdx[0].target_id}})
+                    responses: dict[int, dict] = {}
+                    deadline = time.time() + 10
+                    while time.time() < deadline and len(responses) < 2:
+                        line = proc.stdout.readline()
+                        if not line:
+                            break
+                        parsed = json.loads(line)
+                        if parsed.get("id") in (2, 3):
+                            responses[parsed["id"]] = parsed
+                    self.assertIn(2, responses)
+                    self.assertIn(3, responses)
+                    for rid in (2, 3):
+                        self.assertIsNone(responses[rid].get("error"), responses[rid])
+                        turns = responses[rid]["result"]["thread"]["turns"]
+                        self.assertEqual(len(turns), 1)
+                        self.assertEqual([it["type"] for it in turns[0]["items"]], ["userMessage", "agentMessage"])
+                finally:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
             # 5. Import into Gemini CLI & OpenCode -> read back
             gem_dir = root / "gemini_tmp"
             gem = get_adapter("gemini-cli")
