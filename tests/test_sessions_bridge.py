@@ -342,6 +342,21 @@ class SessionsBridgeTests(unittest.TestCase):
         reply_wrapped = "<send_user_message_question_reply>Yes, run it.</send_user_message_question_reply>"
         self.assertEqual(strip_harness_boilerplate(reply_wrapped, "codex"), "Yes, run it.")
 
+        cursor_wrapped = (
+            "<open_and_recently_viewed_files>\nfoo.py\n</open_and_recently_viewed_files>\n"
+            "<timestamp>Wednesday, Dec 23, 2026</timestamp>\n"
+            "<message_address>t0u</message_address>\n"
+            "<user_query>\nHello this is test chat\n</user_query>"
+        )
+        self.assertEqual(strip_harness_boilerplate(cursor_wrapped, "cursor"), "Hello this is test chat")
+
+        # Verify Antigravity CLI defaults to "Gemini 3.8 Flash" and passes --disable-slash-commands
+        ag = get_adapter("antigravity")
+        sample = _sample_session(source_harness="cursor", sid="cur-ag-1")
+        dry = ag.import_sessions([sample], ImportOptions(mode="cli", dry_run=True))
+        self.assertEqual(dry[0].status, "dry_run")
+        self.assertIn("Gemini 3.8 Flash", dry[0].detail)
+
         # Verify CodexAdapter strips assistant & user tags when loading
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

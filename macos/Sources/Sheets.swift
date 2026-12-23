@@ -185,7 +185,8 @@ final class MigrateSheetState: ObservableObject {
     @Published var maxMessages: Int = 200
     @Published var includeTools: Bool = false
     @Published var includeReasoning: Bool = false
-    @Published var agyMode: String = "bundle"
+    @Published var agyMode: String = "cli"
+    @Published var agyModel: String = "Gemini 3.8 Flash"
     @Published var targetPathOverride: String = ""
 
     @Published var isRunning: Bool = false
@@ -284,28 +285,52 @@ struct MigrateSheet: View {
                 .font(.system(size: 12))
 
                 if state.targetHarness == "antigravity" {
-                    HStack(spacing: 8) {
-                        Text("Antigravity Mode:")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        ForEach([("bundle", "Bundle"), ("api", "API"), ("cli", "CLI")], id: \.0) { modeId, label in
-                            let selected = state.agyMode == modeId
-                            Button {
-                                state.agyMode = modeId
-                            } label: {
-                                Text(label)
-                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule(style: .continuous)
-                                            .fill(selected ? Color.indigo : Color.primary.opacity(0.06))
-                                    )
-                                    .foregroundStyle(selected ? .white : .primary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("Antigravity Mode:")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                            ForEach([("cli", "CLI"), ("bundle", "Bundle (MD)"), ("api", "API")], id: \.0) { modeId, label in
+                                let selected = state.agyMode == modeId
+                                Button {
+                                    state.agyMode = modeId
+                                } label: {
+                                    Text(label)
+                                        .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            Capsule(style: .continuous)
+                                                .fill(selected ? Color.indigo : Color.primary.opacity(0.06))
+                                        )
+                                        .foregroundStyle(selected ? .white : .primary)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+                            Spacer()
                         }
-                        Spacer()
+
+                        if state.agyMode != "bundle" {
+                            HStack(spacing: 8) {
+                                Text("Model:")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                TextField("Gemini 3.8 Flash", text: $state.agyModel)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11.5))
+                                ForEach(["Gemini 3.8 Flash", "Gemini Hydrogen"], id: \.self) { preset in
+                                    Button(preset) {
+                                        state.agyModel = preset
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        } else {
+                            Text("Bundle saves Markdown files only (~/.gemini/antigravity/imported_chats). Use CLI to create a conversation inside Antigravity.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
 
@@ -402,6 +427,7 @@ struct MigrateSheet: View {
                 includeTools: state.includeTools,
                 includeReasoning: state.includeReasoning,
                 agyMode: state.agyMode,
+                model: state.targetHarness == "antigravity" && state.agyMode != "bundle" ? state.agyModel : nil,
                 targetPath: state.targetPathOverride
             )
             if !state.dryRun {

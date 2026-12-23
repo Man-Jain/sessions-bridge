@@ -33,6 +33,8 @@ BOILERPLATE_TAG_PATTERNS = [
     re.compile(r"<ide_opened_file>.*?</ide_opened_file>", re.DOTALL),
     re.compile(r"<ide_selection>.*?</ide_selection>", re.DOTALL),
     re.compile(r"<timestamp>.*?</timestamp>", re.DOTALL),
+    re.compile(r"<message_address>.*?</message_address>", re.DOTALL),
+    re.compile(r"<open_and_recently_viewed_files>.*?</open_and_recently_viewed_files>", re.DOTALL),
 ]
 
 AGENTS_MD_PREFIX_RE = re.compile(

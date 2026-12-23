@@ -289,14 +289,23 @@ def _create_via_agy_cli(
     project: Optional[str] = None,
     max_context_chars: int = 24000,
 ) -> Optional[str]:
-    cmd = [agy_bin, "-p", _build_seed_prompt(session, max_chars=max_context_chars), "--output-format", "json"]
+    cmd = [
+        agy_bin,
+        "-p",
+        _build_seed_prompt(session, max_chars=max_context_chars),
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+    ]
     if model:
         cmd.extend(["--model", model])
     if project:
         cmd.extend(["--project", project])
+    run_cwd: Optional[str] = None
     if session.cwd and os.path.isdir(session.cwd):
         cmd.extend(["--add-dir", session.cwd])
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        run_cwd = session.cwd
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=run_cwd)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"agy exited {proc.returncode}")
     try:
@@ -481,6 +490,8 @@ class AntigravityAdapter(HarnessAdapter):
 
         if mode == "cli":
             agy_bin = find_binary("agy") or "agy"
+            explicit_model = (options.model or "").strip() or None
+            cli_model: Optional[str] = explicit_model or "Gemini 3.8 Flash"
             for s in sessions:
                 if options.dry_run:
                     results.append(
@@ -492,18 +503,30 @@ class AntigravityAdapter(HarnessAdapter):
                             title=s.title,
                             status="dry_run",
                             message_count=len(s.messages),
-                            detail=agy_bin,
+                            detail=f"{agy_bin} (--model {cli_model})",
                         )
                     )
                     continue
                 try:
-                    cid = _create_via_agy_cli(
-                        s,
-                        agy_bin=agy_bin,
-                        model=model,
-                        project=options.project_id,
-                        max_context_chars=options.max_context_chars,
-                    )
+                    try:
+                        cid = _create_via_agy_cli(
+                            s,
+                            agy_bin=agy_bin,
+                            model=cli_model,
+                            project=options.project_id,
+                            max_context_chars=options.max_context_chars,
+                        )
+                    except RuntimeError as exc:
+                        if explicit_model is None and "not recognized" in str(exc).lower():
+                            cid = _create_via_agy_cli(
+                                s,
+                                agy_bin=agy_bin,
+                                model=None,
+                                project=options.project_id,
+                                max_context_chars=options.max_context_chars,
+                            )
+                        else:
+                            raise
                     results.append(
                         ImportResult(
                             target_harness=self.name,
