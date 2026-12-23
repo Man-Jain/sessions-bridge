@@ -5,8 +5,7 @@ from .base import HarnessAdapter, HarnessStatus
 from .claude import ClaudeAdapter
 from .codex import CodexAdapter
 from .cursor import CursorAdapter
-from .other import GeminiCliAdapter, OpenCodeAdapter
-from .pi import PiAdapter
+from .other import OpenCodeAdapter
 from .t3 import T3Adapter
 
 
@@ -15,9 +14,7 @@ ALL_ADAPTERS: tuple[HarnessAdapter, ...] = (
     ClaudeAdapter(),
     AntigravityAdapter(),
     T3Adapter(),
-    PiAdapter(),
     CursorAdapter(),
-    GeminiCliAdapter(),
     OpenCodeAdapter(),
 )
 

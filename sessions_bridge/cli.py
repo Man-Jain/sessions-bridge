@@ -212,7 +212,7 @@ def build_parser(*, default_from: str = "all") -> argparse.ArgumentParser:
         prog="sessions-bridge",
         description=(
             "Universal AI coding session exporter & cross-harness bridge "
-            "(Codex, Claude Code, Antigravity/agy, T3 Code, Pi, Cursor, Gemini CLI, OpenCode)."
+            "(Codex, Claude Code, Antigravity/agy, T3 Code, Cursor, OpenCode)."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)

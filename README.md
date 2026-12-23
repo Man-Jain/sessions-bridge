@@ -10,9 +10,7 @@ A zero-dependency Python CLI and library to **detect**, **export** (Markdown, Pl
 | **Claude Code** | `claude` | `projects/*/*.jsonl` + `sessions-index.json` | `projects/<slug>/<uuid>.jsonl` + `sessions-index.json` | `~/.claude/projects` |
 | **Antigravity (`agy`)** | `antigravity` (`agy`) | `brain/*/transcript.jsonl` + `conversation_summaries.db` | `--mode bundle` (Markdown), `--mode api` (`ConversationService`), `--mode cli` (`agy -p`) | `~/.gemini/antigravity` & `~/.t3/userdata/providers/antigravity/*/antigravity-acp` |
 | **T3 Code** | `t3` | `statev2.sqlite` (`orchestration_v2_*`) | `statev2.sqlite` (`orchestration_v2_*` + FTS5 + `.bak-*` backup) | `~/.t3/userdata/statev2.sqlite` |
-| **Pi** | `pi` | `agent/sessions/**/*.jsonl` (v3 tree) | `agent/sessions/--<cwd>--/*.jsonl` (v3 tree) | `~/.pi/agent/sessions` |
 | **Cursor** | `cursor` | `projects/*/agent-transcripts/*/*.jsonl` (+ `~/.grok/agent-host-daemon` metadata) | `projects/<slug>/agent-transcripts/<uuid>/<uuid>.jsonl` | `~/.cursor/projects` |
-| **Gemini CLI** | `gemini-cli` (`gemini`) | `tmp/*/chats/session-*.json` | `tmp/<hash>/chats/session-*.json` | `~/.gemini/tmp` |
 | **OpenCode** | `opencode` | `storage/session`, `message`, `part` | `storage/session`, `message`, `part` | `~/.local/share/opencode` |
 
 ## Requirements
@@ -45,7 +43,7 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
 # Optional: package a drag-and-drop DMG or install into Applications
-./macos/build_dmg.sh 0.1.1
+./macos/build_dmg.sh 0.1.2
 ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
 
@@ -56,7 +54,7 @@ ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 > ```
 
 The built `.app` bundles `sessions_bridge` inside `Contents/Resources` so it runs standalone and provides:
-- Rounded translucent sidebar listing all detected harnesses (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Pi`, `Cursor`, `Gemini CLI`, `OpenCode`) + external exported folders.
+- Rounded translucent sidebar listing all detected harnesses (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Cursor / Grok Build`, `OpenCode`) + external exported folders.
 - Multi-select session feed with instant search, limit controls, and workspace/model badges.
 - Native transcript inspector with collapsible tool-call and reasoning cards, one-click Copy Markdown, Export sheet, and Cross-Harness Migrate sheet with Dry Run previews.
 
@@ -103,8 +101,8 @@ python3 sessions_bridge.py import --from codex --to t3 --limit 10
 # Antigravity -> Claude Code
 python3 sessions_bridge.py import --from antigravity --to claude --limit 5
 
-# Cursor -> Pi
-python3 sessions_bridge.py import --from cursor --to pi --limit 5
+# OpenCode -> Cursor
+python3 sessions_bridge.py import --from opencode --to cursor --limit 5
 
 # T3 Code -> Codex
 python3 sessions_bridge.py import --from t3 --to codex --limit 5
@@ -142,7 +140,7 @@ python3 sessions_bridge.py import --from-exports ./exported_chats --to claude --
 
 ### Target options (`import`, `migrate`, `import-t3`, `import-agy`)
 
-- `--to <harness>`: Target harness ID (`codex`, `claude`, `antigravity`, `t3`, `pi`, `cursor`, `gemini-cli`, `opencode`).
+- `--to <harness>`: Target harness ID (`codex`, `claude`, `antigravity`, `t3`, `cursor`, `opencode`).
 - `--target <path>` (or `--db`, `--bundle-dir`): Override the default target database or directory.
 - `--overwrite`: Replace existing imported sessions instead of skipping them.
 - `--no-backup`: Skip automatic SQLite `.bak-*` backup before writing to SQLite databases (`t3`, `codex`).
@@ -172,9 +170,8 @@ sessions_bridge/
     claude.py             # Claude Code (~/.claude/projects)
     antigravity.py        # Antigravity / agy
     t3.py                 # T3 Code (~/.t3/userdata/statev2.sqlite)
-    pi.py                 # Pi (~/.pi/agent/sessions)
-    cursor.py             # Cursor (~/.cursor/projects)
-    other.py              # Gemini CLI & OpenCode
+    cursor.py             # Cursor (~/.cursor/projects) & Grok Build
+    other.py              # OpenCode
 codex_bridge/             # Backwards-compatible shim package
 sessions_bridge.py        # Standalone CLI entrypoint
 codex_export_import.py    # Legacy Codex-default CLI entrypoint

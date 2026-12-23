@@ -752,7 +752,7 @@ struct DetailPaneView: View {
                 }
                 Text("Select a session to inspect")
                     .font(.system(size: 15, weight: .semibold))
-                Text("Preview transcripts, export Markdown/JSON, or migrate sessions across Codex, Claude Code, Antigravity, T3 Code, Pi, and Cursor.")
+                Text("Preview transcripts, export Markdown/JSON, or migrate sessions across Codex, Claude Code, Antigravity, T3 Code, Cursor / Grok Build, and OpenCode.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

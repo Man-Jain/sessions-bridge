@@ -19,9 +19,7 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
         case "claude": return "Claude Code"
         case "antigravity": return "Antigravity"
         case "t3": return "T3 Code"
-        case "pi": return "Pi"
-        case "cursor": return "Cursor"
-        case "gemini-cli": return "Gemini CLI"
+        case "cursor": return "Grok Build / Cursor"
         case "opencode": return "OpenCode"
         default: return name.capitalized
         }
@@ -33,9 +31,7 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
         case "claude": return "sparkles"
         case "antigravity": return "atom"
         case "t3": return "square.stack.3d.up"
-        case "pi": return "cpu"
         case "cursor": return "cursorarrow.rays"
-        case "gemini-cli": return "wand.and.stars"
         case "opencode": return "chevron.left.forwardslash.chevron.right"
         default: return "bubble.left.and.bubble.right"
         }
@@ -47,9 +43,7 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
         case "claude": return Color(red: 0.94, green: 0.45, blue: 0.48)
         case "antigravity": return Color(red: 0.68, green: 0.48, blue: 0.98)
         case "t3": return Color(red: 0.30, green: 0.62, blue: 0.98)
-        case "pi": return Color(red: 0.18, green: 0.80, blue: 0.76)
         case "cursor": return Color(red: 0.96, green: 0.72, blue: 0.22)
-        case "gemini-cli": return Color(red: 0.38, green: 0.72, blue: 0.98)
         case "opencode": return Color(red: 0.58, green: 0.64, blue: 0.96)
         default: return Color.accentColor
         }

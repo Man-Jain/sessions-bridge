@@ -25,8 +25,11 @@ BOILERPLATE_TAG_PATTERNS = [
     re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL),
     re.compile(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", re.DOTALL),
     re.compile(r"<runtime_info>.*?</runtime_info>", re.DOTALL),
-    # Claude Code / Cursor
+    # Claude Code / Cursor / Grok Build
     re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL),
+    re.compile(r"<system_reminder>.*?</system_reminder>", re.DOTALL),
+    re.compile(r"<user_info>.*?</user_info>", re.DOTALL),
+    re.compile(r"<git_status>.*?</git_status>", re.DOTALL),
     re.compile(r"<ide_opened_file>.*?</ide_opened_file>", re.DOTALL),
     re.compile(r"<ide_selection>.*?</ide_selection>", re.DOTALL),
     re.compile(r"<timestamp>.*?</timestamp>", re.DOTALL),

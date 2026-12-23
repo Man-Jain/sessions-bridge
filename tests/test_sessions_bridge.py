@@ -63,10 +63,12 @@ class SessionsBridgeTests(unittest.TestCase):
     def test_detect_all_harnesses_returns_expected_names(self) -> None:
         statuses = detect_all_harnesses()
         names = {s.name for s in statuses}
-        for expected in ("codex", "claude", "antigravity", "t3", "pi", "cursor", "gemini-cli", "opencode"):
+        for expected in ("codex", "claude", "antigravity", "t3", "cursor", "opencode"):
             self.assertIn(expected, names)
+        self.assertNotIn("pi", names)
+        self.assertNotIn("gemini-cli", names)
 
-    def test_cross_harness_roundtrips_claude_pi_cursor_codex_gemini_opencode(self) -> None:
+    def test_cross_harness_roundtrips_claude_cursor_codex_opencode(self) -> None:
         sample = _sample_session(source_harness="antigravity", sid="ag-9999")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -88,21 +90,10 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertEqual(claude.import_sessions([sample], ImportOptions(target=claude_dir))[0].status, "skipped_existing")
             self.assertEqual(claude.import_sessions([sample], ImportOptions(target=claude_dir, overwrite=True))[0].status, "overwritten")
 
-            # 2. Import Claude session into Pi -> read back via PiAdapter
-            pi_dir = root / "pi_sessions"
-            pi = get_adapter("pi")
-            res_pi = pi.import_sessions(loaded_c, ImportOptions(target=pi_dir))
-            self.assertEqual(res_pi[0].status, "imported")
-            loaded_pi = pi.load_sessions(LoadOptions(source=pi_dir, include_tools=True, include_reasoning=True))
-            self.assertEqual(len(loaded_pi), 1)
-            self.assertEqual(loaded_pi[0].source_harness, "pi")
-            self.assertEqual(len(loaded_pi[0].messages), 2)
-            self.assertEqual(loaded_pi[0].messages[1].tools[0].name, "run_command")
-
-            # 3. Import Pi session into Cursor -> read back via CursorAdapter
+            # 2. Import Claude session into Cursor -> read back via CursorAdapter
             cursor_dir = root / "cursor_projects"
             cursor = get_adapter("cursor")
-            res_cur = cursor.import_sessions(loaded_pi, ImportOptions(target=cursor_dir))
+            res_cur = cursor.import_sessions(loaded_c, ImportOptions(target=cursor_dir))
             self.assertEqual(res_cur[0].status, "imported")
             loaded_cur = cursor.load_sessions(LoadOptions(source=cursor_dir, include_tools=True))
             self.assertEqual(len(loaded_cur), 1)
@@ -110,7 +101,19 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertEqual(len(loaded_cur[0].messages), 2)
             self.assertIn("How do I migrate", loaded_cur[0].messages[0].text)
 
-            # 4. Import Cursor session into Codex -> read back via CodexAdapter
+            # 2b. Import Claude session into Grok Build daemon store -> read back via CursorAdapter
+            grok_dir = root / "grok_daemon"
+            res_grok = cursor.import_sessions(loaded_c, ImportOptions(target=grok_dir))
+            self.assertEqual(res_grok[0].status, "imported")
+            self.assertTrue((grok_dir / "sessions" / res_grok[0].target_id / "session.sqlite").exists())
+            self.assertTrue((grok_dir / "sessions" / res_grok[0].target_id / "meta.json").exists())
+            loaded_grok = cursor.load_sessions(LoadOptions(source=grok_dir, include_tools=True))
+            self.assertEqual(len(loaded_grok), 1)
+            self.assertEqual(loaded_grok[0].title, "Cross-harness migration test")
+            self.assertEqual(len(loaded_grok[0].messages), 2)
+            self.assertIn("How do I migrate", loaded_grok[0].messages[0].text)
+
+            # 3. Import Cursor session into Codex -> read back via CodexAdapter
             codex_dir = root / "codex_home"
             codex = get_adapter("codex")
             res_cdx = codex.import_sessions(loaded_cur, ImportOptions(target=codex_dir))
@@ -173,14 +176,7 @@ class SessionsBridgeTests(unittest.TestCase):
                     proc.kill()
                     proc.wait(timeout=5)
 
-            # 5. Import into Gemini CLI & OpenCode -> read back
-            gem_dir = root / "gemini_tmp"
-            gem = get_adapter("gemini-cli")
-            self.assertEqual(gem.import_sessions([sample], ImportOptions(target=gem_dir))[0].status, "imported")
-            loaded_gem = gem.load_sessions(LoadOptions(source=gem_dir))
-            self.assertEqual(len(loaded_gem), 1)
-            self.assertEqual(loaded_gem[0].source_harness, "gemini-cli")
-
+            # 4. Import into OpenCode -> read back
             oc_dir = root / "opencode"
             oc = get_adapter("opencode")
             self.assertEqual(oc.import_sessions([sample], ImportOptions(target=oc_dir))[0].status, "imported")
@@ -188,19 +184,19 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertEqual(len(loaded_oc), 1)
             self.assertEqual(loaded_oc[0].source_harness, "opencode")
 
-            # 6. Export and re-parse preserves source_harness
+            # 5. Export and re-parse preserves source_harness
             exp_dir = root / "exports"
-            exported = export_sessions(loaded_pi, exp_dir, fmt="all")
+            exported = export_sessions(loaded_c, exp_dir, fmt="all")
             for f in exported[0]["files"]:
                 reparsed = parse_exported_chat(Path(f))
-                self.assertEqual(reparsed.source_harness, "pi")
+                self.assertEqual(reparsed.source_harness, "claude")
                 self.assertEqual(len(reparsed.messages), 2)
 
-            # 7. CLI --from-exports on multi-format dir deduplicates to 1 session
+            # 6. CLI --from-exports on multi-format dir deduplicates to 1 session
             rc = cli_main(["import", "--from-exports", str(exp_dir), "--to", "claude", "--target", str(root / "cl2"), "--dry-run"])
             self.assertEqual(rc, 0)
-            # 8. CLI show --json + --session-id exact filter
-            rc_show = cli_main(["show", "--from", "pi", "--source", str(pi_dir), "--session-id", loaded_pi[0].session_id, "--json"])
+            # 7. CLI show --json + --session-id exact filter
+            rc_show = cli_main(["show", "--from", "claude", "--source", str(claude_dir / "projects"), "--session-id", loaded_c[0].session_id, "--json"])
             self.assertEqual(rc_show, 0)
             loaded_cl2_dry = get_adapter("claude").import_sessions(
                 [parse_exported_chat(exp_dir / Path(exported[0]["files"][0]).name)],

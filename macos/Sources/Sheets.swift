@@ -204,9 +204,7 @@ struct MigrateSheet: View {
         ("claude", "Claude Code", "sparkles"),
         ("codex", "Codex", "terminal"),
         ("antigravity", "Antigravity", "atom"),
-        ("pi", "Pi", "cpu"),
-        ("cursor", "Cursor", "cursorarrow.rays"),
-        ("gemini-cli", "Gemini CLI", "wand.and.stars"),
+        ("cursor", "Grok Build / Cursor", "cursorarrow.rays"),
         ("opencode", "OpenCode", "chevron.left.forwardslash.chevron.right"),
     ]
 
