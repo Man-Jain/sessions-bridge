@@ -45,7 +45,7 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
 # Optional: package a drag-and-drop DMG or install into Applications
-./macos/build_dmg.sh 0.1.11
+./macos/build_dmg.sh 0.2.0
 ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
 
