@@ -2,6 +2,8 @@
 
 # Sessions Bridge (`sessions_bridge`)
 
+**[Website and demo](https://man-jain.github.io/sessions-bridge/)** · **[Download for Mac](https://github.com/Man-Jain/sessions-bridge/releases/latest)**
+
 A zero-dependency Python CLI and library to **detect**, **export** (Markdown, Plaintext, JSON), and **cross-import** AI coding agent chat sessions across installed agent harnesses.
 
 ## Supported Harnesses
