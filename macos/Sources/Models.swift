@@ -13,22 +13,12 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
 
     var id: String { name }
 
-    var shortName: String {
-        switch name {
-        case "codex": return "Codex"
-        case "claude": return "Claude Code"
-        case "antigravity": return "Antigravity"
-        case "t3": return "T3 Code"
-        case "cursor": return "Grok Build / Cursor"
-        case "opencode": return "OpenCode"
-        default: return name.capitalized
-        }
-    }
+    var shortName: String { HarnessInfo.displayName(for: name) }
 
     static func iconName(for harness: String) -> String {
         switch harness {
         case "codex": return "terminal"
-        case "claude": return "sparkles"
+        case "claude": return "asterisk"
         case "antigravity": return "atom"
         case "t3": return "square.stack.3d.up"
         case "cursor": return "cursorarrow.rays"
@@ -43,13 +33,25 @@ struct HarnessInfo: Codable, Identifiable, Hashable {
 
     static func accentColor(for harness: String) -> Color {
         switch harness {
-        case "codex": return Color(red: 0.16, green: 0.78, blue: 0.54)
-        case "claude": return Color(red: 0.94, green: 0.45, blue: 0.48)
-        case "antigravity": return Color(red: 0.68, green: 0.48, blue: 0.98)
-        case "t3": return Color(red: 0.30, green: 0.62, blue: 0.98)
-        case "cursor": return Color(red: 0.96, green: 0.72, blue: 0.22)
-        case "opencode": return Color(red: 0.58, green: 0.64, blue: 0.96)
-        default: return Color.accentColor
+        case "codex": return SBTheme.dynamic(0x1C7F58, 0x52C795)
+        case "claude": return SBTheme.dynamic(0x9C5A36, 0xDDA07A)
+        case "antigravity": return SBTheme.dynamic(0x6F4DBB, 0xB39AF2)
+        case "t3": return SBTheme.dynamic(0x2467B5, 0x78AEF2)
+        case "cursor": return SBTheme.dynamic(0x856308, 0xDFBA52)
+        case "opencode": return SBTheme.dynamic(0x51616F, 0xAAB9C6)
+        default: return SBTheme.inkSecondary
+        }
+    }
+
+    static func displayName(for harness: String) -> String {
+        switch harness {
+        case "codex": return "Codex"
+        case "claude": return "Claude Code"
+        case "antigravity": return "Antigravity"
+        case "t3": return "T3 Code"
+        case "cursor": return "Grok Build / Cursor"
+        case "opencode": return "OpenCode"
+        default: return harness.capitalized
         }
     }
 }
@@ -68,7 +70,7 @@ struct SessionSummary: Codable, Identifiable, Hashable {
     var id: String { "\(harness)::\(session_id)" }
 
     var workspaceName: String {
-        if cwd.isEmpty { return "No workspace" }
+        if cwd.isEmpty { return "No folder" }
         let url = URL(fileURLWithPath: cwd)
         return url.lastPathComponent.isEmpty ? cwd : url.lastPathComponent
     }
@@ -77,17 +79,7 @@ struct SessionSummary: Codable, Identifiable, Hashable {
         SBFormat.relative(updated_at)
     }
 
-    var harnessDisplayName: String {
-        switch harness {
-        case "codex": return "Codex"
-        case "claude": return "Claude"
-        case "antigravity": return "Antigravity"
-        case "t3": return "T3 Code"
-        case "cursor": return "Cursor"
-        case "opencode": return "OpenCode"
-        default: return harness.capitalized
-        }
-    }
+    var harnessDisplayName: String { HarnessInfo.displayName(for: harness) }
 }
 
 struct ToolEventDTO: Codable, Identifiable, Hashable {

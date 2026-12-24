@@ -1,3 +1,5 @@
+<img src="macos/logo.png" width="112" alt="Sessions Bridge logo">
+
 # Sessions Bridge (`sessions_bridge`)
 
 A zero-dependency Python CLI and library to **detect**, **export** (Markdown, Plaintext, JSON), and **cross-import** AI coding agent chat sessions across installed agent harnesses.
@@ -43,7 +45,7 @@ Build the native SwiftUI macOS desktop app (no Xcode IDE required — only Apple
 ./macos/build_app.sh
 open macos/build/SessionsBridge.app
 # Optional: package a drag-and-drop DMG or install into Applications
-./macos/build_dmg.sh 0.1.10
+./macos/build_dmg.sh 0.1.11
 ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 ```
 
@@ -54,9 +56,14 @@ ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 > ```
 
 The built `.app` bundles `sessions_bridge` inside `Contents/Resources` so it runs standalone and provides:
-- Rounded translucent sidebar listing all detected harnesses (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Cursor / Grok Build`, `OpenCode`) + external exported folders.
-- Multi-select session feed with instant search, limit controls, and workspace/model badges.
-- Native transcript inspector with collapsible tool-call and reasoning cards, one-click Copy Markdown, Export sheet, and Cross-Harness Migrate sheet with Dry Run previews, T3 Provider selector, and running-app warnings (quit Antigravity / T3 Code / OpenCode cleanly before importing).
+- Sidebar listing all detected harnesses, with a bar showing how your sessions are spread across them (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Cursor / Grok Build`, `OpenCode`) + external exported folders.
+- Session list grouped by date, with instant search, arrow-key navigation, and multi-select (click a badge, ⌘-click, ⇧-click, or Space).
+- Transcript reader that folds each run of tool calls and reasoning into one line, renders Markdown (including tables), and has a rail on the right edge for jumping between your prompts.
+- Export sheet, and a Migrate sheet that previews what will change before writing anything, with T3 provider and Antigravity mode options and running-app warnings (quit Antigravity / T3 Code / OpenCode cleanly before importing).
+- Migrate to several harnesses in one go, then send the same sessions on to any others with one click from the finished screen. The harness a session came from is left out of the destinations.
+- Light and dark appearance (View > Appearance).
+
+The logo and app icon are drawn in code by `macos/make_icon.swift`. To export a PNG at any size: `swift macos/make_icon.swift logo.png 1024`.
 
 ## Quick Start
 

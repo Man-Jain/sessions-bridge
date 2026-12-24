@@ -94,7 +94,11 @@ final class BridgeRunner {
             process.waitUntilExit()
 
             if process.terminationStatus != 0 {
-                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if errText.contains("Traceback (most recent call last)") {
+                    // The last line of a Python traceback is the one that says what went wrong.
+                    errText = errText.split(separator: "\n").last.map(String.init) ?? errText
+                }
                 let outText = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 throw BridgeError.commandFailed(errText.isEmpty ? (outText.isEmpty ? "Exited with status \(process.terminationStatus)" : outText) : errText)
             }

@@ -14,7 +14,9 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 echo "1/4 Generating AppIcon.icns..."
-python3 "$SCRIPT_DIR/make_icon.py" "$RES_DIR/AppIcon.icns"
+swiftc "$SCRIPT_DIR/make_icon.swift" -o "$BUILD_DIR/make_icon"
+"$BUILD_DIR/make_icon" "$RES_DIR/AppIcon.icns"
+rm -f "$BUILD_DIR/make_icon"
 
 echo "2/4 Bundling sessions_bridge engine into Resources..."
 cp "$REPO_ROOT/sessions_bridge.py" "$RES_DIR/sessions_bridge.py"
@@ -30,12 +32,7 @@ swiftc \
   -framework AppKit \
   -framework SwiftUI \
   -framework UniformTypeIdentifiers \
-  "$SCRIPT_DIR/Sources/Models.swift" \
-  "$SCRIPT_DIR/Sources/Theme.swift" \
-  "$SCRIPT_DIR/Sources/BridgeRunner.swift" \
-  "$SCRIPT_DIR/Sources/ContentView.swift" \
-  "$SCRIPT_DIR/Sources/Sheets.swift" \
-  "$SCRIPT_DIR/Sources/SessionsBridgeApp.swift" \
+  "$SCRIPT_DIR"/Sources/*.swift \
   -o "$MACOS_DIR/$APP_NAME"
 
 echo "4/4 Writing Info.plist..."
@@ -59,9 +56,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.10</string>
+  <string>0.1.11</string>
   <key>CFBundleVersion</key>
-  <string>10</string>
+  <string>11</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
