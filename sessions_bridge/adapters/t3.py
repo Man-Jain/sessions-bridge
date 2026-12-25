@@ -11,7 +11,10 @@ from typing import Optional
 from ..import_pipeline import (
     PreparedSession,
     is_app_process_running,
+    is_non_project_cwd,
+    is_path_within_workspace,
     prepare_sessions_for_target,
+    resolve_project_workspace_root,
 )
 from ..model import (
     ChatMessage,
@@ -28,6 +31,7 @@ from .base import (
     ImportOptions,
     ImportResult,
     LoadOptions,
+    deterministic_uuid,
     filter_sessions,
     find_binary,
 )
@@ -51,60 +55,156 @@ def backup_sqlite_db(db_path: Path, backup_dir: Optional[Path] = None) -> Path:
     return backup_path
 
 
+def _append_project_created_event(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    title: str,
+    workspace_root: str,
+    occurred_at: str,
+    col_cache: Optional[dict[str, set[str]]] = None,
+) -> Optional[int]:
+    if not _has_table(conn, "orchestration_events"):
+        return None
+    payload = {
+        "projectId": project_id,
+        "title": title,
+        "workspaceRoot": workspace_root,
+        "defaultModelSelection": None,
+        "faviconPath": None,
+        "projectIcon": None,
+        "scripts": [],
+        "createdAt": occurred_at,
+        "updatedAt": occurred_at,
+    }
+    return _insert_row(
+        conn,
+        "orchestration_events",
+        {
+            "event_id": f"sessions-bridge:project:{project_id}:created",
+            "aggregate_kind": "project",
+            "stream_id": project_id,
+            "stream_version": 0,
+            "event_type": "project.created",
+            "occurred_at": occurred_at,
+            "command_id": None,
+            "causation_event_id": None,
+            "correlation_id": None,
+            "actor_kind": "server",
+            "payload_json": json.dumps(payload, ensure_ascii=False),
+            "metadata_json": "{}",
+            "application_event_version": 2,
+        },
+        cache=col_cache,
+        or_clause="IGNORE",
+    )
+
+
 def _resolve_project_id(
     conn: sqlite3.Connection,
     cwd: str,
     explicit_project_id: Optional[str] = None,
-) -> str:
+    *,
+    create_if_missing: bool = True,
+    col_cache: Optional[dict[str, set[str]]] = None,
+) -> tuple[str, str, int]:
     if explicit_project_id:
         row = conn.execute(
-            "SELECT project_id FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL",
+            "SELECT project_id, workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL",
             (explicit_project_id,),
         ).fetchone()
         if not row:
             raise ValueError(f"T3 project_id not found: {explicit_project_id}")
-        return row[0]
+        return row[0], str(row[1] or ""), 0
 
     projects = conn.execute(
         "SELECT project_id, title, workspace_root FROM projection_projects WHERE deleted_at IS NULL"
     ).fetchall()
 
-    if cwd:
-        norm_cwd = os.path.normpath(cwd)
-        matches: list[tuple[int, str]] = []
-        for pid, _title, root in projects:
-            if not root:
+    candidate_root = resolve_project_workspace_root(cwd) if cwd else ""
+    if cwd and not is_non_project_cwd(cwd):
+        matches: list[tuple[int, str, str]] = []
+        for pid, title, root in projects:
+            if not root or title == "No project" or is_non_project_cwd(root):
                 continue
-            norm_root = os.path.normpath(root)
-            if norm_cwd == norm_root or norm_cwd.startswith(norm_root.rstrip("/") + "/"):
-                matches.append((len(norm_root), pid))
+            if is_path_within_workspace(cwd, root) or (
+                candidate_root and is_path_within_workspace(candidate_root, root)
+            ):
+                matches.append((len(os.path.normpath(root)), pid, str(root)))
         if matches:
             matches.sort(reverse=True)
-            return matches[0][1]
+            return matches[0][1], matches[0][2], 0
+
+        if candidate_root and not is_non_project_cwd(candidate_root) and os.path.isdir(candidate_root):
+            new_pid = deterministic_uuid("t3-project", candidate_root)
+            proj_title = Path(candidate_root).name or candidate_root
+            seq = 0
+            if create_if_missing:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                existing_row = conn.execute(
+                    "SELECT deleted_at FROM projection_projects WHERE project_id = ?",
+                    (new_pid,),
+                ).fetchone()
+                if existing_row is None:
+                    _insert_row(
+                        conn,
+                        "projection_projects",
+                        {
+                            "project_id": new_pid,
+                            "title": proj_title,
+                            "workspace_root": candidate_root,
+                            "default_model_id": None,
+                            "default_model_selection_json": None,
+                            "scripts_json": "[]",
+                            "created_at": now_iso,
+                            "updated_at": now_iso,
+                            "deleted_at": None,
+                        },
+                        cache=col_cache,
+                    )
+                    seq = (
+                        _append_project_created_event(
+                            conn,
+                            project_id=new_pid,
+                            title=proj_title,
+                            workspace_root=candidate_root,
+                            occurred_at=now_iso,
+                            col_cache=col_cache,
+                        )
+                        or 0
+                    )
+                elif existing_row[0] is not None:
+                    conn.execute(
+                        "UPDATE projection_projects SET deleted_at = NULL, updated_at = ? WHERE project_id = ?",
+                        (now_iso, new_pid),
+                    )
+            return new_pid, candidate_root, seq
 
     for pid, title, root in projects:
         if title == "No project" or (root and root.endswith("/.t3/scratch")):
-            return pid
+            return pid, str(root or ""), 0
 
     if projects:
-        return projects[0][0]
+        return projects[0][0], str(projects[0][2] or ""), 0
 
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     fallback_id = "import-default-project"
     fallback_root = str(Path.home() / ".t3" / "scratch")
-    _insert_row(
-        conn,
-        "projection_projects",
-        {
-            "project_id": fallback_id,
-            "title": "No project",
-            "workspace_root": fallback_root,
-            "scripts_json": "[]",
-            "created_at": now_iso,
-            "updated_at": now_iso,
-        },
-    )
-    return fallback_id
+    if create_if_missing:
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        _insert_row(
+            conn,
+            "projection_projects",
+            {
+                "project_id": fallback_id,
+                "title": "No project",
+                "workspace_root": fallback_root,
+                "scripts_json": "[]",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            },
+            cache=col_cache,
+        )
+    return fallback_id, fallback_root, 0
 
 
 def _delete_existing_thread(conn: sqlite3.Connection, thread_id: str) -> None:
@@ -323,8 +423,13 @@ class T3Adapter(HarnessAdapter):
                 if rt_row and rt_row[0]:
                     try:
                         rt_payload = json.loads(rt_row[0])
-                        if rt_payload.get("cwd"):
-                            cwd = str(rt_payload["cwd"])
+                        rt_cwd = str(rt_payload.get("cwd") or "")
+                        if rt_cwd:
+                            is_transient_wt = (
+                                "/.t3/worktrees/" in rt_cwd or "/.codex/worktrees/" in rt_cwd
+                            )
+                            if not (is_transient_wt and cwd and not is_non_project_cwd(cwd)):
+                                cwd = rt_cwd
                     except Exception:
                         pass
                 wt_path = tpayload.get("worktreePath")
@@ -462,7 +567,9 @@ class T3Adapter(HarnessAdapter):
                         "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?",
                         (thread_id,),
                     ).fetchone()
-                    pid = _resolve_project_id(conn, prep.cwd, options.project_id)
+                    pid, _, _ = _resolve_project_id(
+                        conn, prep.cwd, options.project_id, create_if_missing=False
+                    )
                     status = "skipped_existing" if (exists and not options.overwrite) else "dry_run"
                     results.append(
                         ImportResult(
@@ -504,7 +611,15 @@ class T3Adapter(HarnessAdapter):
                         "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?",
                         (thread_id,),
                     ).fetchone()
-                    pid = _resolve_project_id(conn, prep.cwd, options.project_id)
+                    pid, proj_root, proj_seq = _resolve_project_id(
+                        conn,
+                        prep.cwd,
+                        options.project_id,
+                        create_if_missing=not (exists and not options.overwrite),
+                        col_cache=col_cache,
+                    )
+                    if proj_seq:
+                        max_event_seq = max(max_event_seq, proj_seq)
 
                     if exists and not options.overwrite:
                         results.append(
@@ -529,7 +644,18 @@ class T3Adapter(HarnessAdapter):
                     driver = prep.target_driver
                     provider_inst = prep.target_provider_id or driver
                     model_name = prep.target_model
-                    worktree_path = prep.cwd if (prep.cwd and os.path.isdir(prep.cwd)) else None
+                    scratch_root = os.path.normpath(str(Path.home() / ".t3" / "scratch"))
+                    norm_cwd = os.path.normpath(prep.cwd) if prep.cwd else ""
+                    if not norm_cwd or not os.path.isdir(norm_cwd):
+                        worktree_path = None
+                    elif proj_root and os.path.normpath(proj_root) == scratch_root:
+                        worktree_path = norm_cwd if norm_cwd.startswith(scratch_root + "/") else None
+                    elif proj_root and is_path_within_workspace(norm_cwd, proj_root):
+                        worktree_path = None
+                    elif is_non_project_cwd(norm_cwd):
+                        worktree_path = None
+                    else:
+                        worktree_path = norm_cwd
 
                     thread_payload = {
                         "createdBy": "system",

@@ -4,12 +4,18 @@ import hashlib
 import json
 import os
 import sqlite3
+import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from ..import_pipeline import atomic_write_text, prepare_sessions_for_target
+from ..import_pipeline import (
+    atomic_write_text,
+    is_non_project_cwd,
+    prepare_sessions_for_target,
+    resolve_project_workspace_root,
+)
 from ..model import (
     ChatMessage,
     Session,
@@ -183,6 +189,7 @@ def parse_grok_daemon_session(
             pass
 
         prompt_hashes: list[bytes] = []
+        root_workspace_uri = ""
         if manifest.get("manifestVersion") == 2:
             rows = conn.execute(
                 "SELECT value FROM cursorDiskKV WHERE key LIKE 'agentHost:prompt:%' ORDER BY key ASC"
@@ -194,7 +201,14 @@ def parse_grok_daemon_session(
                 (f"agentKv:blob:{manifest['latestRootBlobIdHex']}",),
             ).fetchone()
             if root_row and root_row[0]:
-                prompt_hashes = _pb_decode_repeated_bytes(bytes(root_row[0]), 1)
+                root_bytes = bytes(root_row[0])
+                prompt_hashes = _pb_decode_repeated_bytes(root_bytes, 1)
+                ws_chunks = _pb_decode_repeated_bytes(root_bytes, 9)
+                if ws_chunks:
+                    try:
+                        root_workspace_uri = ws_chunks[0].decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        root_workspace_uri = ""
 
         messages: list[ChatMessage] = []
         pending_tools: list[ToolEvent] = []
@@ -314,6 +328,28 @@ def parse_grok_daemon_session(
     wpaths = dmeta.get("workspacePaths")
     if isinstance(wpaths, list) and wpaths:
         cwd = str(wpaths[0])
+    if not cwd:
+        data_db = session_dir.parent.parent / "data.sqlite"
+        if data_db.exists():
+            try:
+                dconn = sqlite3.connect(f"file:{data_db}?mode=ro", uri=True, timeout=5.0)
+                erow = dconn.execute(
+                    "SELECT value FROM ItemTable WHERE key = ?",
+                    (f"agentHostDaemon:execConfig:{sid}",),
+                ).fetchone()
+                dconn.close()
+                if erow and erow[0]:
+                    ecfg = json.loads(erow[0])
+                    ewp = ecfg.get("workspacePaths") if isinstance(ecfg, dict) else None
+                    if isinstance(ewp, list) and ewp:
+                        cwd = str(ewp[0])
+            except Exception:
+                pass
+    if not cwd and root_workspace_uri:
+        if root_workspace_uri.startswith("file://"):
+            cwd = urllib.parse.unquote(root_workspace_uri[len("file://") :])
+        else:
+            cwd = root_workspace_uri
 
     title = (dmeta.get("title") or listing.get("title") or "").strip() or derive_title(
         messages, f"Cursor {sid[:8]}"
@@ -620,19 +656,29 @@ def _write_grok_daemon_session(
         dconn.close()
 
     # 5. Ensure workspace is listed in Grok Build sidebar-state.json if importing to live daemon
-    if register_molten_workspace and cwd and DEFAULT_MOLTEN_SIDEBAR_STATE.exists():
+    if (
+        register_molten_workspace
+        and cwd
+        and not is_non_project_cwd(cwd)
+        and DEFAULT_MOLTEN_SIDEBAR_STATE.exists()
+    ):
         try:
-            sstate = json.loads(DEFAULT_MOLTEN_SIDEBAR_STATE.read_text(encoding="utf-8"))
-            wss = sstate.get("workspaces")
-            if isinstance(wss, list):
-                existing_paths = {os.path.normpath(str(w.get("path") or "")) for w in wss if isinstance(w, dict)}
-                norm_cwd = os.path.normpath(cwd)
-                if norm_cwd not in existing_paths:
-                    wss.append({"path": norm_cwd, "lastUsedAtMs": updated_ms})
-                    DEFAULT_MOLTEN_SIDEBAR_STATE.write_text(
-                        json.dumps(sstate, separators=(",", ":"), ensure_ascii=False),
-                        encoding="utf-8",
-                    )
+            candidate_root = resolve_project_workspace_root(cwd)
+            if not is_non_project_cwd(candidate_root) and os.path.isdir(candidate_root):
+                sstate = json.loads(DEFAULT_MOLTEN_SIDEBAR_STATE.read_text(encoding="utf-8"))
+                wss = sstate.get("workspaces")
+                if isinstance(wss, list):
+                    existing_paths = {
+                        os.path.normpath(str(w.get("path") or ""))
+                        for w in wss
+                        if isinstance(w, dict)
+                    }
+                    if candidate_root not in existing_paths:
+                        wss.append({"path": candidate_root, "lastUsedAtMs": updated_ms})
+                        atomic_write_text(
+                            DEFAULT_MOLTEN_SIDEBAR_STATE,
+                            json.dumps(sstate, separators=(",", ":"), ensure_ascii=False),
+                        )
         except Exception:
             pass
 

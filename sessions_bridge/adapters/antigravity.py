@@ -18,9 +18,13 @@ from ..exporters import export_sessions, render_markdown
 from ..import_pipeline import (
     PreparedSession,
     atomic_write_bytes,
+    atomic_write_text,
     backup_file,
     is_app_process_running,
+    is_non_project_cwd,
+    is_path_within_workspace,
     prepare_sessions_for_target,
+    resolve_project_workspace_root,
 )
 from ..model import (
     ChatMessage,
@@ -62,25 +66,61 @@ def discover_antigravity_roots(explicit_source: Optional[Path] = None) -> list[P
     return roots
 
 
+def _parse_file_uri(uri: str) -> str:
+    s = str(uri or "").strip()
+    if s.startswith("file://"):
+        return urllib.parse.unquote(s[len("file://") :])
+    return s
+
+
 def _parse_workspace_uris(raw: str) -> str:
     if not raw:
         return ""
     try:
         uris = json.loads(raw)
         if isinstance(uris, list) and uris:
-            first = str(uris[0])
-            if first.startswith("file://"):
-                return urllib.parse.unquote(first[len("file://") :])
-            return first
+            return _parse_file_uri(str(uris[0]))
     except Exception:
         pass
     return ""
+
+
+def _ag_projects_dir(ag_root: Path) -> Path:
+    return ag_root.parent / "config" / "projects"
+
+
+def _load_ag_config_projects(projects_dir: Path) -> dict[str, tuple[str, str]]:
+    """Return {project_id: (name, folder_path)} from Antigravity's config/projects/*.json."""
+    out: dict[str, tuple[str, str]] = {}
+    if not projects_dir.exists():
+        return out
+    for jf in sorted(projects_dir.glob("*.json")):
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = str(data.get("id") or jf.stem).strip()
+        name = str(data.get("name") or "").strip()
+        folder = ""
+        resources = (data.get("projectResources") or {}).get("resources")
+        if isinstance(resources, list):
+            for res in resources:
+                if isinstance(res, dict) and res.get("folderUri"):
+                    folder = _parse_file_uri(str(res["folderUri"]))
+                    if folder:
+                        break
+        if pid:
+            out[pid] = (name, folder)
+    return out
 
 
 def _load_summaries_map(root: Path) -> dict[str, dict]:
     db_path = root / "conversation_summaries.db"
     if not db_path.exists():
         return {}
+    cfg_projects = _load_ag_config_projects(_ag_projects_dir(root))
     out: dict[str, dict] = {}
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
@@ -90,11 +130,15 @@ def _load_summaries_map(root: Path) -> dict[str, dict]:
             FROM conversation_summaries
             """
         ):
+            pid = str(project_id or "")
+            cwd = _parse_workspace_uris(workspace_uris)
+            if not cwd and pid in cfg_projects:
+                cwd = cfg_projects[pid][1]
             out[cid] = {
                 "title": title or preview or "",
                 "last_modified_time": normalize_iso_timestamp(lmt),
-                "cwd": _parse_workspace_uris(workspace_uris),
-                "project_id": project_id or "",
+                "cwd": cwd,
+                "project_id": pid,
                 "parent_conversation_id": parent_id or "",
             }
         conn.close()
@@ -529,28 +573,79 @@ def _ensure_conversation_summaries_schema(conn: sqlite3.Connection) -> set[str]:
 
 def _resolve_ag_project_id(
     conn: Optional[sqlite3.Connection],
+    *,
+    ag_root: Path,
+    cwd: str,
     file_uri: str,
     explicit_project_id: Optional[str],
-) -> str:
+    create_if_missing: bool = False,
+) -> tuple[str, str]:
+    """Return (project_id, project_label) matching or registering the origin workspace in Antigravity."""
+    projects_dir = _ag_projects_dir(ag_root)
+    cfg_projects = _load_ag_config_projects(projects_dir)
     if explicit_project_id:
-        return explicit_project_id
-    if conn is not None and file_uri:
+        pname, _ = cfg_projects.get(explicit_project_id, ("", ""))
+        return explicit_project_id, pname or (Path(cwd).name if cwd else "")
+
+    candidate_root = resolve_project_workspace_root(cwd) if (cwd and not is_non_project_cwd(cwd)) else cwd
+
+    # 1. Match existing registered Antigravity config/projects/*.json by workspace path
+    if cwd and not is_non_project_cwd(cwd):
+        cfg_matches: list[tuple[int, str, str]] = []
+        for pid, (pname, folder) in cfg_projects.items():
+            if not folder or is_non_project_cwd(folder):
+                continue
+            if is_path_within_workspace(cwd, folder) or (
+                candidate_root and is_path_within_workspace(candidate_root, folder)
+            ):
+                cfg_matches.append((len(os.path.normpath(folder)), pid, pname or Path(folder).name))
+        if cfg_matches:
+            cfg_matches.sort(reverse=True)
+            _, pid, pname = cfg_matches[0]
+            return pid, pname
+
+    # 2. Match existing project_id in conversation_summaries.db
+    if conn is not None and file_uri and cwd and not is_non_project_cwd(cwd):
         try:
             ws_json = json.dumps([file_uri])
             row = conn.execute(
                 """
                 SELECT project_id FROM conversation_summaries
-                WHERE workspace_uris = ? AND project_id != '' AND project_id != 'default-cli-project'
+                WHERE workspace_uris = ?
+                  AND project_id NOT IN ('', 'default-cli-project', 'outside-of-project')
                 ORDER BY last_modified_time DESC
                 LIMIT 1
                 """,
                 (ws_json,),
             ).fetchone()
             if row and row[0]:
-                return str(row[0])
+                pid = str(row[0])
+                pname = cfg_projects.get(pid, ("", ""))[0] or Path(candidate_root).name
+                return pid, pname
         except Exception:
             pass
-    return "outside-of-project"
+
+    # 3. Create a project config for concrete workspaces on disk so Antigravity groups the chat cleanly
+    if cwd and not is_non_project_cwd(cwd) and os.path.isdir(candidate_root):
+        pid = deterministic_uuid("antigravity-project", candidate_root)
+        pname = Path(candidate_root).name or candidate_root
+        proj_file = projects_dir / f"{pid}.json"
+        if create_if_missing and not proj_file.exists():
+            proj_uri = _cwd_to_file_uri(candidate_root)
+            proj_payload = {
+                "id": pid,
+                "name": pname,
+                "projectResources": {
+                    "resources": [{"folderUri": proj_uri}],
+                },
+                "permissionGrants": {"v2Migrated": True},
+                "settings": {},
+                "isWorkspaceOnly": False,
+            }
+            atomic_write_text(proj_file, json.dumps(proj_payload, indent=2, ensure_ascii=False) + "\n")
+        return pid, pname
+
+    return "outside-of-project", (Path(cwd).name if cwd else "")
 
 
 def _derived_uuid(namespace: str, seed: str) -> str:
@@ -694,7 +789,14 @@ def _import_session_to_local_store(
     tid = _derived_uuid("antigravity-traj", cid)
     inv_uuid = _derived_uuid("antigravity-inv", cid)
     file_uri = _cwd_to_file_uri(prep.cwd)
-    project_id = _resolve_ag_project_id(summaries_conn, file_uri, options.project_id)
+    project_id, proj_label = _resolve_ag_project_id(
+        summaries_conn,
+        ag_root=ag_root,
+        cwd=prep.cwd,
+        file_uri=file_uri,
+        explicit_project_id=options.project_id,
+        create_if_missing=True,
+    )
 
     base_epoch = time.time()
     c_sec, c_nanos, _, _ = _parse_ts_parts(prep.created_at or (kept[0].timestamp if kept else ""), base_epoch)
@@ -895,7 +997,7 @@ def _import_session_to_local_store(
                     "DELETE FROM conversations_fts WHERE conversation_id = ?",
                     (cid,),
                 )
-                proj_label = Path(prep.cwd).name if prep.cwd else ""
+                proj_name = proj_label or (Path(prep.cwd).name if prep.cwd else "")
                 u_ns = int(u_sec) * 1_000_000_000 + int(u_nanos)
                 summaries_conn.execute(
                     """
@@ -904,9 +1006,9 @@ def _import_session_to_local_store(
                         last_modified_time, step_count, last_step_created_at, archived,
                         user_step_byte_offsets, agent_step_byte_offsets,
                         title, workspace, project, user_body, agent_body
-                    ) VALUES (?, -1, 0, 0, ?, ?, ?, 0, '', '', ?, '', ?, '', '')
+                    ) VALUES (?, -1, 0, 0, ?, ?, ?, 0, '', '', ?, ?, ?, '', '')
                     """,
-                    (cid, u_ns, len(step_rows), u_ns, title, proj_label),
+                    (cid, u_ns, len(step_rows), u_ns, title, proj_name, proj_name),
                 )
                 summaries_conn.execute(
                     """

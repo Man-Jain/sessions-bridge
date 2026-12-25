@@ -17,6 +17,7 @@ from typing import Any, Optional
 
 from ..import_pipeline import (
     is_app_process_running,
+    is_non_project_cwd,
     load_opencode_provider_info,
     prepare_sessions_for_target,
     resolve_opencode_provider_and_model,
@@ -536,7 +537,21 @@ class OpenCodeAdapter(HarnessAdapter):
             "FROM session_v2 ORDER BY time_updated DESC, time_created DESC"
         ):
             sid = str(s_row["id"])
-            cwd = str(s_row["directory"] or projects.get(str(s_row["project_id"] or ""), ""))
+            proj_wt = projects.get(str(s_row["project_id"] or ""), "")
+            raw_dir = str(s_row["directory"] or "")
+            if (
+                proj_wt
+                and not is_non_project_cwd(proj_wt)
+                and (
+                    not raw_dir
+                    or is_non_project_cwd(raw_dir)
+                    or "/.t3/worktrees/" in raw_dir
+                    or "/.codex/worktrees/" in raw_dir
+                )
+            ):
+                cwd = proj_wt
+            else:
+                cwd = raw_dir or proj_wt
             title = str(s_row["title"] or "")
             s_model_obj = _json_loads(s_row["model"], {})
             s_model = s_model_obj.get("id") or s_model_obj.get("modelID") if isinstance(s_model_obj, dict) else None
@@ -1234,7 +1249,7 @@ class OpenCodeAdapter(HarnessAdapter):
                 sid = prep.target_id
                 kept = prep.messages
                 resolved = _resolve_opencode_project(prep.cwd)
-                if not options.dry_run:
+                if not options.dry_run and not is_non_project_cwd(resolved.worktree):
                     desktop_projects_to_register.append((resolved.project_id, resolved.worktree, _iso_to_ms(prep.updated_at, now_ms)))
                 provider_id, model_id = resolve_opencode_provider_and_model(
                     prep.source,
@@ -1264,7 +1279,11 @@ class OpenCodeAdapter(HarnessAdapter):
                     continue
 
                 ts_val = _iso_to_ms(prep.updated_at, now_ms)
-                if os.path.isdir(resolved.worktree) and ts_val >= preferred_ts:
+                if (
+                    not is_non_project_cwd(resolved.worktree)
+                    and os.path.isdir(resolved.worktree)
+                    and ts_val >= preferred_ts
+                ):
                     preferred_ts = ts_val
                     preferred_dir = resolved.worktree
 

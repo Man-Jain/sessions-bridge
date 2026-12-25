@@ -1061,6 +1061,343 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0].messages[0].text, sess.messages[0].text)
 
+    def test_project_preservation_t3_claude_antigravity_codex_cursor(self) -> None:
+        import os
+        import subprocess
+        from sessions_bridge.adapters.claude import decode_claude_project_slug, encode_claude_project_slug
+        from sessions_bridge.import_pipeline import resolve_project_workspace_root
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Create real project directories (one git repo + linked worktree, one hyphenated dir)
+            hyphen_proj = root / "my-hyphen-app"
+            hyphen_proj.mkdir(parents=True)
+            real_hyphen_proj = os.path.realpath(str(hyphen_proj))
+
+            git_repo = root / "main-git-repo"
+            git_repo.mkdir(parents=True)
+            real_git_repo = os.path.realpath(str(git_repo))
+            subprocess.run(["git", "-C", str(git_repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(git_repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(git_repo), "config", "user.name", "Test"], check=True, capture_output=True)
+            (git_repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(git_repo), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            linked_wt = root / "wt-feature"
+            subprocess.run(["git", "-C", str(git_repo), "worktree", "add", str(linked_wt), "-b", "feat/proj"], check=True, capture_output=True)
+
+            self.assertEqual(
+                os.path.realpath(resolve_project_workspace_root(str(linked_wt))),
+                real_git_repo,
+            )
+
+            # 1. Claude origin hyphenated slug decode without explicit cwd in JSONL
+            claude_proj_dir = root / "claude" / "projects" / encode_claude_project_slug(real_hyphen_proj)
+            claude_proj_dir.mkdir(parents=True)
+            cl_sid = "11111111-aaaa-bbbb-cccc-222222222222"
+            (claude_proj_dir / f"{cl_sid}.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "user",
+                                "sessionId": cl_sid,
+                                "timestamp": "2026-12-24T10:00:00Z",
+                                "message": {"role": "user", "content": "Hello hyphen project"},
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "sessionId": cl_sid,
+                                "timestamp": "2026-12-24T10:00:05Z",
+                                "message": {"role": "assistant", "model": "claude-sonnet-4-5", "content": [{"type": "text", "text": "Hi!"}]},
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(decode_claude_project_slug(encode_claude_project_slug(real_hyphen_proj)), real_hyphen_proj)
+            claude = get_adapter("claude")
+            loaded_cl = claude.load_sessions(LoadOptions(source=root / "claude" / "projects"))
+            self.assertEqual(len(loaded_cl), 1)
+            self.assertEqual(loaded_cl[0].cwd, real_hyphen_proj)
+
+            # 2. Import Claude session into T3 DB with only "No project" -> auto-creates project + project.created event
+            t3_db = root / "t3_statev2.sqlite"
+            conn = sqlite3.connect(str(t3_db))
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    default_model_id TEXT,
+                    default_model_selection_json TEXT,
+                    scripts_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    deleted_at TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    default_provider TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    active_provider_thread_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    deleted_at TEXT,
+                    payload_json TEXT NOT NULL,
+                    provider_instance_id TEXT,
+                    fork_run_ids_json TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_messages (
+                    message_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT,
+                    node_id TEXT,
+                    role TEXT NOT NULL,
+                    streaming INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_turn_items (
+                    turn_item_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT,
+                    node_id TEXT,
+                    provider_thread_id TEXT,
+                    provider_turn_id TEXT,
+                    parent_item_id TEXT,
+                    ordinal INTEGER NOT NULL,
+                    type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    aggregate_kind TEXT NOT NULL,
+                    stream_id TEXT NOT NULL,
+                    stream_version INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    command_id TEXT,
+                    causation_event_id TEXT,
+                    correlation_id TEXT,
+                    actor_kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    application_event_version INTEGER
+                );
+                CREATE TABLE provider_session_runtime (
+                    thread_id TEXT PRIMARY KEY,
+                    provider_name TEXT,
+                    adapter_key TEXT,
+                    runtime_mode TEXT,
+                    status TEXT,
+                    last_seen_at TEXT,
+                    resume_cursor_json TEXT,
+                    runtime_payload_json TEXT
+                );
+                """
+            )
+            scratch_dir = str(Path.home() / ".t3" / "scratch")
+            conn.execute(
+                "INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) VALUES (?, ?, ?, '[]', ?, ?)",
+                ("no-proj-id", "No project", scratch_dir, "2026-12-24T09:00:00Z", "2026-12-24T09:00:00Z"),
+            )
+            conn.commit()
+            conn.close()
+
+            t3 = get_adapter("t3")
+            dry_t3 = t3.import_sessions(loaded_cl, ImportOptions(target=t3_db, backup=False, dry_run=True))
+            self.assertEqual(dry_t3[0].status, "dry_run")
+            conn = sqlite3.connect(str(t3_db))
+            self.assertEqual(conn.execute("SELECT count(*) FROM projection_projects").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT count(*) FROM orchestration_events").fetchone()[0], 0)
+            conn.close()
+
+            res_t3 = t3.import_sessions(loaded_cl, ImportOptions(target=t3_db, backup=False))
+            self.assertEqual(res_t3[0].status, "imported")
+            conn = sqlite3.connect(str(t3_db))
+            proj_rows = conn.execute(
+                "SELECT project_id, title, workspace_root FROM projection_projects WHERE project_id != 'no-proj-id'"
+            ).fetchall()
+            self.assertEqual(len(proj_rows), 1)
+            created_pid, created_ptitle, created_root = proj_rows[0]
+            self.assertEqual(created_ptitle, "my-hyphen-app")
+            self.assertEqual(created_root, real_hyphen_proj)
+            th_row = conn.execute(
+                "SELECT project_id, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+                (res_t3[0].target_id,),
+            ).fetchone()
+            self.assertEqual(th_row[0], created_pid)
+            self.assertIsNone(json.loads(th_row[1])["worktreePath"])
+            proj_ev = conn.execute(
+                "SELECT event_type, stream_id, payload_json FROM orchestration_events WHERE aggregate_kind = 'project'"
+            ).fetchone()
+            self.assertIsNotNone(proj_ev)
+            self.assertEqual(proj_ev[0], "project.created")
+            self.assertEqual(proj_ev[1], created_pid)
+            self.assertEqual(json.loads(proj_ev[2])["workspaceRoot"], real_hyphen_proj)
+
+            # T3 origin keeps proj_root when runtime cwd is a transient /.t3/worktrees/ path
+            conn.execute(
+                "INSERT INTO provider_session_runtime (thread_id, runtime_payload_json) VALUES (?, ?)",
+                (res_t3[0].target_id, json.dumps({"cwd": "/Users/manankpatni/.t3/worktrees/tmp-wt-123"})),
+            )
+            conn.commit()
+            conn.close()
+            loaded_t3 = t3.load_sessions(LoadOptions(source=t3_db, session_filter=cl_sid))
+            self.assertEqual(len(loaded_t3), 1)
+            self.assertEqual(loaded_t3[0].cwd, real_hyphen_proj)
+
+            # 3. Import linked worktree session into Antigravity -> creates config/projects/<pid>.json & FTS workspace/project,
+            #    and origin read recovers cwd from config/projects/<pid>.json when workspace_uris is empty.
+            ag_root = root / "gemini" / "antigravity"
+            ag = get_adapter("antigravity")
+            wt_sess = Session(
+                session_id="wt-ag-1",
+                source_harness="t3",
+                title="Worktree feature chat",
+                created_at="2026-12-24T11:00:00Z",
+                updated_at="2026-12-24T11:05:00Z",
+                cwd=str(linked_wt),
+                messages=[
+                    ChatMessage(role="user", text="Implement feature", raw_text="Implement feature", timestamp="2026-12-24T11:00:00Z"),
+                    ChatMessage(role="assistant", text="Done.", raw_text="Done.", timestamp="2026-12-24T11:01:00Z"),
+                ],
+            )
+            dry_ag = ag.import_sessions([wt_sess], ImportOptions(target=ag_root, backup=False, dry_run=True))
+            self.assertEqual(dry_ag[0].status, "dry_run")
+            self.assertFalse((ag_root.parent / "config" / "projects").exists())
+
+            # Pre-create conversations_fts schema matching real Antigravity DB (let adapter create conversation_summaries)
+            ag_root.mkdir(parents=True, exist_ok=True)
+            seed_cs = sqlite3.connect(str(ag_root / "conversation_summaries.db"))
+            seed_cs.execute(
+                """
+                CREATE TABLE conversations_fts (
+                    conversation_id TEXT,
+                    chunk_index INTEGER,
+                    chunk_first_step INTEGER,
+                    chunk_last_step INTEGER,
+                    last_modified_time INTEGER,
+                    step_count INTEGER,
+                    last_step_created_at INTEGER,
+                    archived INTEGER,
+                    user_step_byte_offsets TEXT,
+                    agent_step_byte_offsets TEXT,
+                    title TEXT,
+                    workspace TEXT,
+                    project TEXT,
+                    user_body TEXT,
+                    agent_body TEXT
+                )
+                """
+            )
+            seed_cs.commit()
+            seed_cs.close()
+
+            res_ag = ag.import_sessions([wt_sess], ImportOptions(target=ag_root, backup=False))
+            self.assertEqual(res_ag[0].status, "imported")
+            cfg_files = list((ag_root.parent / "config" / "projects").glob("*.json"))
+            self.assertEqual(len(cfg_files), 1)
+            cfg_obj = json.loads(cfg_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(cfg_obj["name"], "main-git-repo")
+            folder_uri = cfg_obj["projectResources"]["resources"][0]["folderUri"]
+            self.assertEqual(os.path.realpath(folder_uri.replace("file://", "")), real_git_repo)
+
+            cs_conn = sqlite3.connect(str(ag_root / "conversation_summaries.db"))
+            s_row = cs_conn.execute(
+                "SELECT project_id FROM conversation_summaries WHERE conversation_id = ?",
+                (res_ag[0].target_id,),
+            ).fetchone()
+            self.assertEqual(s_row[0], cfg_obj["id"])
+            fts_row = cs_conn.execute(
+                "SELECT workspace, project FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1",
+                (res_ag[0].target_id,),
+            ).fetchone()
+            self.assertEqual(fts_row, ("main-git-repo", "main-git-repo"))
+            # Simulate empty workspace_uris in summaries DB -> load_sessions resolves cwd from config/projects/<pid>.json
+            cs_conn.execute(
+                "UPDATE conversation_summaries SET workspace_uris = '[]' WHERE conversation_id = ?",
+                (res_ag[0].target_id,),
+            )
+            cs_conn.commit()
+            cs_conn.close()
+
+            loaded_ag = ag.load_sessions(LoadOptions(source=ag_root))
+            self.assertEqual(len(loaded_ag), 1)
+            self.assertEqual(os.path.realpath(loaded_ag[0].cwd), real_git_repo)
+
+            # Non-project cwd ($HOME) maps Antigravity to outside-of-project without adding config/projects files
+            home_sess = Session(
+                session_id="home-ag-1",
+                source_harness="codex",
+                title="Home scratch",
+                created_at="2026-12-24T12:00:00Z",
+                updated_at="2026-12-24T12:01:00Z",
+                cwd=str(Path.home()),
+                messages=[ChatMessage(role="user", text="hi", raw_text="hi", timestamp="2026-12-24T12:00:00Z")],
+            )
+            res_home_ag = ag.import_sessions([home_sess], ImportOptions(target=ag_root, backup=False))
+            self.assertEqual(len(list((ag_root.parent / "config" / "projects").glob("*.json"))), 1)
+            cs_conn = sqlite3.connect(str(ag_root / "conversation_summaries.db"))
+            home_pid = cs_conn.execute(
+                "SELECT project_id FROM conversation_summaries WHERE conversation_id = ?",
+                (res_home_ag[0].target_id,),
+            ).fetchone()[0]
+            cs_conn.close()
+            self.assertEqual(home_pid, "outside-of-project")
+
+            # 4. Codex .codex-global-state.json project assignment on import & worktree fallback on origin read
+            codex_home = root / "codex_home"
+            codex = get_adapter("codex")
+            self.assertEqual(codex.import_sessions(loaded_cl, ImportOptions(target=codex_home, dry_run=True))[0].status, "dry_run")
+            self.assertFalse((codex_home / ".codex-global-state.json").exists())
+
+            res_cdx = codex.import_sessions(loaded_cl, ImportOptions(target=codex_home, backup=False))
+            self.assertEqual(res_cdx[0].status, "imported")
+            gstate = json.loads((codex_home / ".codex-global-state.json").read_text(encoding="utf-8"))
+            assign = gstate["thread-project-assignments"].get(res_cdx[0].target_id)
+            self.assertIsNotNone(assign)
+            cdx_pid = assign["projectId"]
+            self.assertIn(cdx_pid, gstate["project-order"])
+            self.assertEqual(gstate["local-projects"][cdx_pid]["rootPaths"], [real_hyphen_proj])
+            self.assertNotIn(res_cdx[0].target_id, gstate["projectless-thread-ids"])
+
+            # Origin fallback: rewrite rollout session_meta cwd to transient /.codex/worktrees/ -> loader recovers real_hyphen_proj
+            rollout_p = Path(res_cdx[0].detail)
+            rl_lines = [json.loads(ln) for ln in rollout_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            rl_lines[0]["payload"]["cwd"] = "/Users/manankpatni/.codex/worktrees/aaaa/tmp"
+            rollout_p.write_text("\n".join(json.dumps(r) for r in rl_lines) + "\n", encoding="utf-8")
+            loaded_cdx = codex.load_sessions(LoadOptions(source=codex_home / "sessions"))
+            self.assertEqual(len(loaded_cdx), 1)
+            self.assertEqual(loaded_cdx[0].cwd, real_hyphen_proj)
+
+            # 5. Cursor / Grok daemon origin fallback reads execConfig from data.sqlite when meta.json omits workspacePaths
+            grok_dir = root / "grok_daemon"
+            cursor = get_adapter("cursor")
+            res_cur = cursor.import_sessions(loaded_cl, ImportOptions(target=grok_dir, backup=False))
+            self.assertEqual(res_cur[0].status, "imported")
+            meta_file = grok_dir / "sessions" / res_cur[0].target_id / "meta.json"
+            meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+            meta_obj.pop("workspacePaths", None)
+            meta_file.write_text(json.dumps(meta_obj), encoding="utf-8")
+            loaded_cur = cursor.load_sessions(LoadOptions(source=grok_dir))
+            self.assertEqual(len(loaded_cur), 1)
+            self.assertEqual(loaded_cur[0].cwd, real_hyphen_proj)
+
 
 if __name__ == "__main__":
     unittest.main()

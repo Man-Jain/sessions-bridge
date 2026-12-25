@@ -11,7 +11,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
-from ..import_pipeline import atomic_write_text, prepare_sessions_for_target
+from ..import_pipeline import (
+    atomic_write_text,
+    backup_file,
+    is_non_project_cwd,
+    is_path_within_workspace,
+    prepare_sessions_for_target,
+    resolve_project_workspace_root,
+)
 from ..model import (
     ChatMessage,
     Session,
@@ -27,6 +34,7 @@ from .base import (
     ImportOptions,
     ImportResult,
     LoadOptions,
+    deterministic_uuid,
     filter_sessions,
     find_binary,
 )
@@ -187,6 +195,30 @@ def _load_codex_titles(codex_dir: Path) -> dict[str, dict]:
                 if model:
                     entry["model"] = model
             conn.close()
+        except Exception:
+            pass
+
+    global_state = codex_dir / ".codex-global-state.json"
+    if global_state.exists():
+        try:
+            gdata = json.loads(global_state.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(gdata, dict):
+                local_projects = gdata.get("local-projects") or {}
+                assignments = gdata.get("thread-project-assignments") or {}
+                if isinstance(local_projects, dict) and isinstance(assignments, dict):
+                    for sid, assign in assignments.items():
+                        if not isinstance(assign, dict):
+                            continue
+                        pid = str(assign.get("projectId") or "")
+                        proj = local_projects.get(pid)
+                        if not isinstance(proj, dict):
+                            continue
+                        roots = proj.get("rootPaths")
+                        if isinstance(roots, list) and roots and isinstance(roots[0], str) and roots[0]:
+                            entry = meta.setdefault(sid, {})
+                            entry["project_cwd"] = roots[0]
+                            if not entry.get("cwd"):
+                                entry["cwd"] = roots[0]
         except Exception:
             pass
     return meta
@@ -392,6 +424,14 @@ def parse_codex_files(
         updated_at = updated_at or created_at
 
         idx_entry = index_meta.get(sid) or {}
+        if idx_entry.get("project_cwd") and (
+            not cwd
+            or is_non_project_cwd(cwd)
+            or "/.codex/worktrees/" in cwd
+            or "/.t3/worktrees/" in cwd
+        ):
+            if not is_non_project_cwd(idx_entry["project_cwd"]):
+                cwd = idx_entry["project_cwd"]
         if not cwd and idx_entry.get("cwd"):
             cwd = idx_entry["cwd"]
         if not model and idx_entry.get("model"):
@@ -427,6 +467,100 @@ def _iso_to_epoch(ts: str) -> int:
         return int(datetime.fromisoformat(s).timestamp())
     except Exception:
         return int(datetime.now(timezone.utc).timestamp())
+
+
+def _update_codex_global_state(
+    codex_home: Path,
+    assignments: list[tuple[str, str, int]],
+    *,
+    backup: bool = True,
+) -> None:
+    if not assignments:
+        return
+    global_state_path = codex_home / ".codex-global-state.json"
+    state: dict = {}
+    if global_state_path.exists():
+        try:
+            loaded = json.loads(global_state_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except Exception:
+            state = {}
+
+    local_projects = state.get("local-projects")
+    if not isinstance(local_projects, dict):
+        local_projects = {}
+        state["local-projects"] = local_projects
+    project_order = state.get("project-order")
+    if not isinstance(project_order, list):
+        project_order = []
+        state["project-order"] = project_order
+    thread_assignments = state.get("thread-project-assignments")
+    if not isinstance(thread_assignments, dict):
+        thread_assignments = {}
+        state["thread-project-assignments"] = thread_assignments
+    projectless = state.get("projectless-thread-ids")
+    if not isinstance(projectless, list):
+        projectless = []
+        state["projectless-thread-ids"] = projectless
+
+    changed = False
+    for target_sid, cwd, ts_ms in assignments:
+        if not cwd or is_non_project_cwd(cwd):
+            continue
+        candidate_root = resolve_project_workspace_root(cwd)
+        if not candidate_root or is_non_project_cwd(candidate_root):
+            continue
+
+        matched_pid: Optional[str] = None
+        best_len = -1
+        for pid, pinfo in local_projects.items():
+            if not isinstance(pinfo, dict):
+                continue
+            roots = pinfo.get("rootPaths")
+            if not isinstance(roots, list):
+                continue
+            for rp in roots:
+                if not isinstance(rp, str) or not rp or is_non_project_cwd(rp):
+                    continue
+                if is_path_within_workspace(cwd, rp) or is_path_within_workspace(candidate_root, rp):
+                    rlen = len(os.path.normpath(rp))
+                    if rlen > best_len:
+                        best_len = rlen
+                        matched_pid = str(pid)
+
+        if matched_pid is None:
+            if not os.path.isdir(candidate_root):
+                continue
+            matched_pid = deterministic_uuid("codex-project", candidate_root)
+            local_projects[matched_pid] = {
+                "id": matched_pid,
+                "name": Path(candidate_root).name or candidate_root,
+                "rootPaths": [candidate_root],
+                "createdAt": ts_ms,
+                "updatedAt": ts_ms,
+            }
+            if matched_pid not in project_order:
+                project_order.append(matched_pid)
+            changed = True
+        else:
+            if matched_pid not in project_order:
+                project_order.append(matched_pid)
+                changed = True
+
+        desired_assign = {"projectKind": "local", "projectId": matched_pid}
+        if thread_assignments.get(target_sid) != desired_assign:
+            thread_assignments[target_sid] = desired_assign
+            changed = True
+        if target_sid in projectless:
+            state["projectless-thread-ids"] = [t for t in projectless if t != target_sid]
+            projectless = state["projectless-thread-ids"]
+            changed = True
+
+    if changed:
+        if backup and global_state_path.exists():
+            backup_file(global_state_path)
+        atomic_write_text(global_state_path, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
 
 
 class CodexAdapter(HarnessAdapter):
@@ -518,6 +652,7 @@ class CodexAdapter(HarnessAdapter):
         results: list[ImportResult] = []
         index_entries_to_append: list[dict] = []
         db_rows_to_upsert: list[dict] = []
+        global_state_assignments: list[tuple[str, str, int]] = []
 
         for prep in prepared:
             target_sid = prep.target_id
@@ -743,6 +878,9 @@ class CodexAdapter(HarnessAdapter):
                     "first_user_message": first_user[:4000],
                 }
             )
+            global_state_assignments.append(
+                (target_sid, cwd, _iso_to_epoch(updated_at) * 1000)
+            )
 
             results.append(
                 ImportResult(
@@ -813,5 +951,12 @@ class CodexAdapter(HarnessAdapter):
                         )
             finally:
                 conn.close()
+
+        if global_state_assignments:
+            _update_codex_global_state(
+                codex_home,
+                global_state_assignments,
+                backup=options.backup,
+            )
 
         return results

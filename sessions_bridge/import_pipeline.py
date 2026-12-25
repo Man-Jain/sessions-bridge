@@ -419,6 +419,82 @@ def normalize_session_cwd(raw_cwd: Optional[str]) -> str:
     return str(Path.home())
 
 
+def is_non_project_cwd(raw_cwd: Optional[str]) -> bool:
+    """Return True when cwd is empty, filesystem root, $HOME, or a harness scratch directory."""
+    raw = (raw_cwd or "").strip()
+    if not raw:
+        return True
+    norm = os.path.normpath(os.path.expanduser(raw))
+    home = os.path.normpath(str(Path.home()))
+    if norm in ("", ".", "/", home):
+        return True
+    scratch_prefixes = (
+        os.path.normpath(os.path.join(home, ".t3", "scratch")),
+        os.path.normpath(os.path.join(home, "Library", "Application Support", "Claude", "scratch-workspaces")),
+    )
+    for pref in scratch_prefixes:
+        if norm == pref or norm.startswith(pref + "/"):
+            return True
+    return False
+
+
+def is_path_within_workspace(cwd: Optional[str], workspace_root: Optional[str]) -> bool:
+    """Return True when cwd equals workspace_root or is inside it."""
+    if not cwd or not workspace_root:
+        return False
+    norm_cwd = os.path.normpath(os.path.expanduser(cwd))
+    norm_root = os.path.normpath(os.path.expanduser(workspace_root))
+    if norm_root == "/":
+        return False
+    if norm_cwd == norm_root or norm_cwd.startswith(norm_root.rstrip("/") + "/"):
+        return True
+    try:
+        real_cwd = os.path.realpath(norm_cwd)
+        real_root = os.path.realpath(norm_root)
+        return real_cwd == real_root or real_cwd.startswith(real_root.rstrip("/") + "/")
+    except Exception:
+        return False
+
+
+def resolve_project_workspace_root(raw_cwd: Optional[str]) -> str:
+    """Resolve a session cwd to its main git repo root (handling linked worktrees) or normalized dir."""
+    norm = normalize_session_cwd(raw_cwd)
+    if is_non_project_cwd(norm) or not os.path.isdir(norm):
+        return norm
+
+    home = os.path.normpath(str(Path.home()))
+    try:
+        proc = subprocess.run(
+            ["git", "-C", norm, "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+        )
+        if proc.returncode == 0:
+            first_wt: Optional[str] = None
+            for line in proc.stdout.splitlines():
+                if line.startswith("worktree "):
+                    first_wt = line[len("worktree ") :].strip()
+                    break
+            if first_wt:
+                norm_wt = os.path.normpath(first_wt)
+                if not is_non_project_cwd(norm_wt) and os.path.isdir(norm_wt):
+                    # Preserve non-worktree symlink spelling when norm itself equals norm_wt via realpath
+                    if os.path.realpath(norm) == os.path.realpath(norm_wt):
+                        return norm
+                    return norm_wt
+    except Exception:
+        pass
+
+    # Fallback: walk upward for a .git directory (ignoring $HOME)
+    cur = Path(norm)
+    while cur != cur.parent and os.path.normpath(str(cur)) != home:
+        if (cur / ".git").exists():
+            return os.path.normpath(str(cur))
+        cur = cur.parent
+    return norm
+
+
 def normalize_chat_messages(
     session: Session,
     options: ImportOptions,

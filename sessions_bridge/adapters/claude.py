@@ -43,9 +43,32 @@ def encode_claude_project_slug(cwd: str) -> str:
 
 
 def decode_claude_project_slug(slug: str) -> str:
-    if slug.startswith("-"):
-        return "/" + slug[1:].replace("-", "/")
-    return slug
+    if not slug.startswith("-"):
+        return slug
+    parts = slug[1:].split("-")
+    cur = Path("/")
+    i = 0
+    while i < len(parts):
+        matched = False
+        if cur.is_dir():
+            for end in range(len(parts), i, -1):
+                seps = ("-", "_", ".") if end > i + 1 else ("-",)
+                for sep in seps:
+                    name = sep.join(parts[i:end])
+                    if not name:
+                        continue
+                    candidate = cur / name
+                    if candidate.exists():
+                        cur = candidate
+                        i = end
+                        matched = True
+                        break
+                if matched:
+                    break
+        if not matched:
+            cur = cur / parts[i]
+            i += 1
+    return str(cur)
 
 
 def _extract_claude_content(
