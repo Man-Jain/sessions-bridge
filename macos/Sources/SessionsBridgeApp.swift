@@ -62,9 +62,16 @@ struct BridgeCommands: Commands {
     @ObservedObject var vm: BridgeViewModel
     @AppStorage(AppearanceChoice.key) private var appearance = AppearanceChoice.system.rawValue
 
-    private var sheetOpen: Bool { vm.showExportSheet || vm.showMigrateSheet }
+    private var sheetOpen: Bool { vm.showExportSheet || vm.showMigrateSheet || vm.showUpdateSheet }
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") {
+                vm.showUpdateSheet = true
+                Task { await vm.updater.checkForUpdates(silent: false) }
+            }
+            .disabled(sheetOpen)
+        }
         CommandGroup(replacing: .newItem) {
             Button("Open Exported Folder…") { vm.pickExportedFolder() }
                 .keyboardShortcut("o")

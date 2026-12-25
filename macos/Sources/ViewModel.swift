@@ -37,8 +37,10 @@ final class BridgeViewModel: ObservableObject {
 
     @Published var showExportSheet: Bool = false
     @Published var showMigrateSheet: Bool = false
+    @Published var showUpdateSheet: Bool = false
     @Published var feedWidth: CGFloat = 340
     @Published private(set) var searchFocusRequests = 0
+    let updater = AppUpdater.shared
 
     private struct ListKey: Hashable {
         let selection: SidebarSelection

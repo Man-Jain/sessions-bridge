@@ -32,13 +32,19 @@ struct ContentView: View {
                 .opacity(0)
                 .accessibilityHidden(true)
         }
-        .task { await vm.refreshAll() }
+        .task {
+            await vm.refreshAll()
+            await vm.updater.checkOnLaunchIfNeeded()
+        }
         .onChange(of: appearance) { _, _ in AppearanceChoice.current.apply() }
         .sheet(isPresented: $vm.showExportSheet) {
             ExportSheet(vm: vm) { vm.showExportSheet = false }
         }
         .sheet(isPresented: $vm.showMigrateSheet) {
             MigrateSheet(vm: vm) { vm.showMigrateSheet = false }
+        }
+        .sheet(isPresented: $vm.showUpdateSheet) {
+            UpdateSheet(updater: vm.updater) { vm.showUpdateSheet = false }
         }
         .alert("Couldn't check your coding agents", isPresented: Binding(
             get: { vm.errorMessage != nil },

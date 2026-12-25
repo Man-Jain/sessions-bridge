@@ -13,7 +13,7 @@ STAGING_DIR="$BUILD_DIR/dmg-staging"
 VERIFY_MNT="$BUILD_DIR/dmg-verify-mnt"
 
 # Always build a clean, freshly signed .app bundle before packaging
-bash "$SCRIPT_DIR/build_app.sh"
+bash "$SCRIPT_DIR/build_app.sh" "$VERSION"
 
 find "$APP_BUNDLE/Contents/Resources" -name "__pycache__" -type d -exec rm -rf {} +
 xattr -cr "$APP_BUNDLE"

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @ObservedObject var vm: BridgeViewModel
+    @ObservedObject private var updater = AppUpdater.shared
     @Namespace private var namespace
 
     private var archiveURL: URL? {
@@ -54,11 +55,20 @@ struct SidebarView: View {
                 .padding(.horizontal, 10)
             }
 
-            Button { vm.pickExportedFolder() } label: {
-                Label("Open exported folder…", systemImage: "folder")
+            VStack(alignment: .leading, spacing: 6) {
+                Button { vm.pickExportedFolder() } label: {
+                    Label("Open exported folder…", systemImage: "folder")
+                }
+                .buttonStyle(SBButtonStyle(kind: .quiet))
+                .help("Browse sessions you exported earlier (⌘O)")
+
+                SidebarUpdateButton(updater: updater) {
+                    vm.showUpdateSheet = true
+                    if !updater.phase.isBusy && !updater.hasUpdateAvailable {
+                        Task { await updater.checkForUpdates(silent: false) }
+                    }
+                }
             }
-            .buttonStyle(SBButtonStyle(kind: .quiet))
-            .help("Browse sessions you exported earlier (⌘O)")
             .padding(10)
         }
         .background(SBTheme.sidebar)
@@ -154,5 +164,59 @@ private struct SourceRow: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct SidebarUpdateButton: View {
+    @ObservedObject var updater: AppUpdater
+    let action: () -> Void
+
+    @Local private var hovering = false
+
+    private var labelText: String {
+        if updater.hasUpdateAvailable, let info = updater.latestInfo {
+            return "Update \(info.displayVersion)"
+        }
+        switch updater.phase {
+        case .checking: return "Checking…"
+        case .downloading(let progress, _, _): return "Downloading \(Int((progress * 100).rounded()))%"
+        case .verifying, .staging, .installing: return "Updating…"
+        default: return "Check updates"
+        }
+    }
+
+    var body: some View {
+        let hasUpdate = updater.hasUpdateAvailable
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if hasUpdate {
+                    Circle()
+                        .fill(SBTheme.accent)
+                        .frame(width: 6, height: 6)
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(SBTheme.inkTertiary)
+                }
+                Text(labelText)
+                    .font(.system(size: 11.5, weight: hasUpdate ? .semibold : .medium))
+                    .foregroundStyle(hasUpdate ? SBTheme.accentText : SBTheme.inkSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("v\(updater.currentVersionString)")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(SBTheme.inkTertiary)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hasUpdate ? SBTheme.accentWash : (hovering ? SBTheme.wash : .clear))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(hasUpdate ? "Download and install the latest release from GitHub" : "Check GitHub Releases for app updates")
     }
 }
