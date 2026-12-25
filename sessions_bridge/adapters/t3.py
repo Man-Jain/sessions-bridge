@@ -92,13 +92,17 @@ def _resolve_project_id(
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     fallback_id = "import-default-project"
     fallback_root = str(Path.home() / ".t3" / "scratch")
-    conn.execute(
-        """
-        INSERT INTO projection_projects (
-            project_id, title, workspace_root, scripts_json, created_at, updated_at
-        ) VALUES (?, ?, ?, '[]', ?, ?)
-        """,
-        (fallback_id, "No project", fallback_root, now_iso, now_iso),
+    _insert_row(
+        conn,
+        "projection_projects",
+        {
+            "project_id": fallback_id,
+            "title": "No project",
+            "workspace_root": fallback_root,
+            "scripts_json": "[]",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        },
     )
     return fallback_id
 
@@ -160,6 +164,41 @@ def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
     )
 
 
+def _table_columns(
+    conn: sqlite3.Connection,
+    table_name: str,
+    cache: Optional[dict[str, set[str]]] = None,
+) -> set[str]:
+    if cache is not None and table_name in cache:
+        return cache[table_name]
+    cols = {row[1] for row in conn.execute(f'PRAGMA table_info("{table_name}")')}
+    if cache is not None:
+        cache[table_name] = cols
+    return cols
+
+
+def _insert_row(
+    conn: sqlite3.Connection,
+    table_name: str,
+    values: dict[str, object],
+    *,
+    cache: Optional[dict[str, set[str]]] = None,
+    or_clause: str = "",
+) -> int:
+    cols = _table_columns(conn, table_name, cache=cache)
+    filtered = [(k, v) for k, v in values.items() if k in cols]
+    if not filtered:
+        raise sqlite3.OperationalError(f"Table {table_name} has none of the expected columns")
+    col_sql = ", ".join(f'"{k}"' for k, _ in filtered)
+    ph_sql = ", ".join("?" for _ in filtered)
+    prefix = f"INSERT OR {or_clause}" if or_clause else "INSERT"
+    cur = conn.execute(
+        f'{prefix} INTO "{table_name}" ({col_sql}) VALUES ({ph_sql})',
+        [v for _, v in filtered],
+    )
+    return int(cur.lastrowid or 0)
+
+
 def _append_orchestration_event(
     conn: sqlite3.Connection,
     *,
@@ -171,30 +210,32 @@ def _append_orchestration_event(
     actor_kind: str,
     payload: dict,
     provider_instance_id: Optional[str] = None,
+    col_cache: Optional[dict[str, set[str]]] = None,
 ) -> Optional[int]:
     if not _has_table(conn, "orchestration_events"):
         return None
     meta = {"providerInstanceId": provider_instance_id} if provider_instance_id else {}
-    cur = conn.execute(
-        """
-        INSERT OR REPLACE INTO orchestration_events (
-            event_id, aggregate_kind, stream_id, stream_version, event_type,
-            occurred_at, command_id, causation_event_id, correlation_id,
-            actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (?, 'thread', ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, 2)
-        """,
-        (
-            event_id,
-            thread_id,
-            stream_version,
-            event_type,
-            occurred_at,
-            actor_kind,
-            json.dumps(payload, ensure_ascii=False),
-            json.dumps(meta, ensure_ascii=False),
-        ),
+    return _insert_row(
+        conn,
+        "orchestration_events",
+        {
+            "event_id": event_id,
+            "aggregate_kind": "thread",
+            "stream_id": thread_id,
+            "stream_version": stream_version,
+            "event_type": event_type,
+            "occurred_at": occurred_at,
+            "command_id": None,
+            "causation_event_id": None,
+            "correlation_id": None,
+            "actor_kind": actor_kind,
+            "payload_json": json.dumps(payload, ensure_ascii=False),
+            "metadata_json": json.dumps(meta, ensure_ascii=False),
+            "application_event_version": 2,
+        },
+        cache=col_cache,
+        or_clause="REPLACE",
     )
-    return cur.lastrowid
 
 
 class T3Adapter(HarnessAdapter):
@@ -237,6 +278,7 @@ class T3Adapter(HarnessAdapter):
         st = db_path.stat()
         sessions: list[Session] = []
         try:
+            has_runtime_table = _has_table(conn, "provider_session_runtime")
             proj_roots = {
                 pid: (root or "")
                 for pid, root in conn.execute(
@@ -270,10 +312,14 @@ class T3Adapter(HarnessAdapter):
 
                 cwd = proj_roots.get(pid, "")
                 # Check provider_session_runtime cwd if available
-                rt_row = conn.execute(
-                    "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id = ?",
-                    (tid,),
-                ).fetchone()
+                rt_row = (
+                    conn.execute(
+                        "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id = ?",
+                        (tid,),
+                    ).fetchone()
+                    if has_runtime_table
+                    else None
+                )
                 if rt_row and rt_row[0]:
                     try:
                         rt_payload = json.loads(rt_row[0])
@@ -443,8 +489,10 @@ class T3Adapter(HarnessAdapter):
 
         try:
             with conn:
+                col_cache: dict[str, set[str]] = {}
                 has_metadata_table = _has_table(conn, "orchestration_v2_projection_metadata")
                 has_events_table = _has_table(conn, "orchestration_events")
+                has_turn_item_positions = _has_table(conn, "orchestration_v2_turn_item_positions")
                 max_event_seq = 0
                 if has_events_table:
                     row_seq = conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events").fetchone()
@@ -521,24 +569,26 @@ class T3Adapter(HarnessAdapter):
                         "deletedAt": None,
                     }
 
-                    conn.execute(
-                        """
-                        INSERT INTO orchestration_v2_projection_threads (
-                            thread_id, project_id, title, default_provider, runtime_mode,
-                            interaction_mode, active_provider_thread_id, created_at, updated_at,
-                            archived_at, deleted_at, payload_json, provider_instance_id, fork_run_ids_json
-                        ) VALUES (?, ?, ?, ?, 'full-access', 'default', NULL, ?, ?, NULL, NULL, ?, ?, NULL)
-                        """,
-                        (
-                            thread_id,
-                            pid,
-                            prep.title,
-                            driver,
-                            created_at,
-                            updated_at,
-                            json.dumps(thread_payload, ensure_ascii=False),
-                            provider_inst,
-                        ),
+                    _insert_row(
+                        conn,
+                        "orchestration_v2_projection_threads",
+                        {
+                            "thread_id": thread_id,
+                            "project_id": pid,
+                            "title": prep.title,
+                            "default_provider": driver,
+                            "runtime_mode": "full-access",
+                            "interaction_mode": "default",
+                            "active_provider_thread_id": None,
+                            "created_at": created_at,
+                            "updated_at": updated_at,
+                            "archived_at": None,
+                            "deleted_at": None,
+                            "payload_json": json.dumps(thread_payload, ensure_ascii=False),
+                            "provider_instance_id": provider_inst,
+                            "fork_run_ids_json": None,
+                        },
+                        cache=col_cache,
                     )
 
                     stream_ver = 0
@@ -552,6 +602,7 @@ class T3Adapter(HarnessAdapter):
                         actor_kind="server",
                         payload=thread_payload,
                         provider_instance_id=provider_inst,
+                        col_cache=col_cache,
                     )
                     if seq:
                         max_event_seq = max(max_event_seq, seq)
@@ -582,23 +633,34 @@ class T3Adapter(HarnessAdapter):
                                 "This thread keeps the first user message and the most recent history."
                             ),
                         }
-                        conn.execute(
-                            """
-                            INSERT INTO orchestration_v2_projection_turn_items (
-                                turn_item_id, thread_id, run_id, node_id, provider_thread_id,
-                                provider_turn_id, parent_item_id, ordinal, type, status,
-                                updated_at, payload_json, inline_work_output
-                            ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, ?, 'system_notice', 'completed', ?, ?, 0)
-                            """,
-                            (notice_id, thread_id, ordinal, created_at, json.dumps(notice_payload, ensure_ascii=False)),
+                        _insert_row(
+                            conn,
+                            "orchestration_v2_projection_turn_items",
+                            {
+                                "turn_item_id": notice_id,
+                                "thread_id": thread_id,
+                                "run_id": None,
+                                "node_id": None,
+                                "provider_thread_id": None,
+                                "provider_turn_id": None,
+                                "parent_item_id": None,
+                                "ordinal": ordinal,
+                                "type": "system_notice",
+                                "status": "completed",
+                                "updated_at": created_at,
+                                "payload_json": json.dumps(notice_payload, ensure_ascii=False),
+                                "inline_work_output": 0,
+                            },
+                            cache=col_cache,
                         )
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
-                            VALUES (?, ?, ?)
-                            """,
-                            (thread_id, notice_id, ordinal),
-                        )
+                        if has_turn_item_positions:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
+                                VALUES (?, ?, ?)
+                                """,
+                                (thread_id, notice_id, ordinal),
+                            )
                         seq = _append_orchestration_event(
                             conn,
                             event_id=f"sessions-bridge:turn-item:{notice_id}",
@@ -608,6 +670,7 @@ class T3Adapter(HarnessAdapter):
                             occurred_at=created_at,
                             actor_kind="server",
                             payload=notice_payload,
+                            col_cache=col_cache,
                         )
                         if seq:
                             max_event_seq = max(max_event_seq, seq)
@@ -633,14 +696,23 @@ class T3Adapter(HarnessAdapter):
                             "createdAt": msg_ts,
                             "updatedAt": msg_ts,
                         }
-                        conn.execute(
-                            """
-                            INSERT INTO orchestration_v2_projection_messages (
-                                message_id, thread_id, run_id, node_id, role, streaming,
-                                created_at, updated_at, payload_json, search_text, cjk_bigrams
-                            ) VALUES (?, ?, NULL, NULL, ?, 0, ?, ?, ?, NULL, NULL)
-                            """,
-                            (msg_id, thread_id, msg.role, msg_ts, msg_ts, json.dumps(msg_payload, ensure_ascii=False)),
+                        _insert_row(
+                            conn,
+                            "orchestration_v2_projection_messages",
+                            {
+                                "message_id": msg_id,
+                                "thread_id": thread_id,
+                                "run_id": None,
+                                "node_id": None,
+                                "role": msg.role,
+                                "streaming": 0,
+                                "created_at": msg_ts,
+                                "updated_at": msg_ts,
+                                "payload_json": json.dumps(msg_payload, ensure_ascii=False),
+                                "search_text": None,
+                                "cjk_bigrams": None,
+                            },
+                            cache=col_cache,
                         )
                         seq = _append_orchestration_event(
                             conn,
@@ -651,6 +723,7 @@ class T3Adapter(HarnessAdapter):
                             occurred_at=msg_ts,
                             actor_kind="server",
                             payload=msg_payload,
+                            col_cache=col_cache,
                         )
                         if seq:
                             max_event_seq = max(max_event_seq, seq)
@@ -705,23 +778,34 @@ class T3Adapter(HarnessAdapter):
                                 "streaming": False,
                             }
 
-                        conn.execute(
-                            """
-                            INSERT INTO orchestration_v2_projection_turn_items (
-                                turn_item_id, thread_id, run_id, node_id, provider_thread_id,
-                                provider_turn_id, parent_item_id, ordinal, type, status,
-                                updated_at, payload_json, inline_work_output
-                            ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, 'completed', ?, ?, 0)
-                            """,
-                            (item_id, thread_id, ordinal, item_type, msg_ts, json.dumps(item_payload, ensure_ascii=False)),
+                        _insert_row(
+                            conn,
+                            "orchestration_v2_projection_turn_items",
+                            {
+                                "turn_item_id": item_id,
+                                "thread_id": thread_id,
+                                "run_id": None,
+                                "node_id": None,
+                                "provider_thread_id": None,
+                                "provider_turn_id": None,
+                                "parent_item_id": None,
+                                "ordinal": ordinal,
+                                "type": item_type,
+                                "status": "completed",
+                                "updated_at": msg_ts,
+                                "payload_json": json.dumps(item_payload, ensure_ascii=False),
+                                "inline_work_output": 0,
+                            },
+                            cache=col_cache,
                         )
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
-                            VALUES (?, ?, ?)
-                            """,
-                            (thread_id, item_id, ordinal),
-                        )
+                        if has_turn_item_positions:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal)
+                                VALUES (?, ?, ?)
+                                """,
+                                (thread_id, item_id, ordinal),
+                            )
                         seq = _append_orchestration_event(
                             conn,
                             event_id=f"sessions-bridge:turn-item:{item_id}",
@@ -731,6 +815,7 @@ class T3Adapter(HarnessAdapter):
                             occurred_at=msg_ts,
                             actor_kind="server",
                             payload=item_payload,
+                            col_cache=col_cache,
                         )
                         if seq:
                             max_event_seq = max(max_event_seq, seq)

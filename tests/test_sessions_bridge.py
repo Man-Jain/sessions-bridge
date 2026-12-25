@@ -975,6 +975,92 @@ class SessionsBridgeTests(unittest.TestCase):
             self.assertEqual(rconn.execute("SELECT COUNT(*) FROM boot").fetchone()[0], 0)
             rconn.close()
 
+    def test_t3_import_supports_older_schema_without_migrated_columns(self) -> None:
+        """T3 databases before recent migrations lack cjk_bigrams, search_text, inline_work_output, etc."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t3_db = root / "legacy_statev2.sqlite"
+            conn = sqlite3.connect(str(t3_db))
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    scripts_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    deleted_at TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    default_provider TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    active_provider_thread_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    deleted_at TEXT,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_messages (
+                    message_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT,
+                    node_id TEXT,
+                    role TEXT NOT NULL,
+                    streaming INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_turn_items (
+                    turn_item_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT,
+                    node_id TEXT,
+                    provider_thread_id TEXT,
+                    provider_turn_id TEXT,
+                    parent_item_id TEXT,
+                    ordinal INTEGER NOT NULL,
+                    type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    aggregate_kind TEXT NOT NULL,
+                    stream_id TEXT NOT NULL,
+                    stream_version INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    command_id TEXT,
+                    causation_event_id TEXT,
+                    correlation_id TEXT,
+                    actor_kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            sess = _sample_session(source_harness="claude", sid="claude-legacy-t3")
+            t3 = get_adapter("t3")
+            res = t3.import_sessions([sess], ImportOptions(target=t3_db, backup=False))
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0].status, "imported")
+
+            loaded = t3.load_sessions(LoadOptions(source=t3_db, session_filter="claude-legacy-t3"))
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].messages[0].text, sess.messages[0].text)
+
 
 if __name__ == "__main__":
     unittest.main()
