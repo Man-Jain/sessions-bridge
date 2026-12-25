@@ -20,6 +20,7 @@ from ..import_pipeline import (
     is_non_project_cwd,
     load_opencode_provider_info,
     prepare_sessions_for_target,
+    remove_path,
     resolve_opencode_provider_and_model,
 )
 from ..model import (
@@ -32,6 +33,8 @@ from ..model import (
     strip_harness_boilerplate,
 )
 from .base import (
+    DeleteOptions,
+    DeleteResult,
     HarnessAdapter,
     HarnessStatus,
     ImportOptions,
@@ -1581,4 +1584,136 @@ class OpenCodeAdapter(HarnessAdapter):
                     str(sess_file),
                 )
             )
+        return results
+
+    def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
+        db_path = self._db_path(options.target)
+        storage = self._storage_dir(options.target) if (options.target is None or options.target.is_dir()) else None
+
+        db_existing: set[str] = set()
+        if db_path and db_path.exists():
+            try:
+                conn = _open_ro_sqlite(db_path)
+                try:
+                    tables = _table_names(conn)
+                    for s in sessions:
+                        sid = s.session_id
+                        found = False
+                        if "session_v2" in tables:
+                            found = bool(conn.execute("SELECT 1 FROM session_v2 WHERE id = ?", (sid,)).fetchone())
+                        if not found and "session" in tables:
+                            found = bool(conn.execute("SELECT 1 FROM session WHERE id = ?", (sid,)).fetchone())
+                        if found:
+                            db_existing.add(sid)
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        results: list[DeleteResult] = []
+        db_ids_to_delete: set[str] = set()
+
+        for s in sessions:
+            sid = s.session_id
+            file_targets: list[Path] = []
+            seen: set[Path] = set()
+
+            def _add(p: Path) -> None:
+                if not p.exists():
+                    return
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    file_targets.append(p)
+
+            if storage and storage.exists():
+                sess_root = storage / "session"
+                if sess_root.exists():
+                    for p in sess_root.rglob(f"{sid}.json"):
+                        _add(p)
+                msg_dir = storage / "message" / sid
+                if msg_dir.exists():
+                    for mf in msg_dir.glob("*.json"):
+                        part_dir = storage / "part" / mf.stem
+                        if part_dir.exists():
+                            _add(part_dir)
+                    _add(msg_dir)
+
+            in_db = sid in db_existing
+            if not in_db and not file_targets:
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=sid,
+                        title=s.title,
+                        status="not_found",
+                        detail=str(db_path or storage or DEFAULT_OPENCODE_DATA_DIR),
+                    )
+                )
+                continue
+
+            if options.dry_run:
+                paths = [str(p) for p in file_targets]
+                if in_db and db_path:
+                    paths.insert(0, str(db_path))
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=sid,
+                        title=s.title,
+                        status="dry_run",
+                        detail=", ".join(paths),
+                        removed_paths=paths,
+                    )
+                )
+                continue
+
+            removed_paths: list[str] = []
+            modes: set[str] = set()
+            if in_db and db_path:
+                db_ids_to_delete.add(sid)
+                removed_paths.append(str(db_path))
+            for p in file_targets:
+                ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                if ok:
+                    removed_paths.append(str(p))
+                    modes.add(mode)
+
+            status = "trashed" if (modes == {"trashed"} and not in_db) else ("trashed" if "trashed" in modes else "deleted")
+            results.append(
+                DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status=status,
+                    detail=", ".join(removed_paths),
+                    removed_paths=removed_paths,
+                )
+            )
+
+        if db_ids_to_delete and db_path and db_path.exists():
+            if options.backup:
+                from .t3 import backup_sqlite_db
+                backup_sqlite_db(db_path)
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+            conn.execute("PRAGMA busy_timeout = 10000")
+            try:
+                tables = _table_names(conn)
+                with conn:
+                    for sid in db_ids_to_delete:
+                        if "session_part" in tables:
+                            conn.execute("DELETE FROM session_part WHERE session_id = ?", (sid,))
+                        if "session_message" in tables:
+                            conn.execute("DELETE FROM session_message WHERE session_id = ?", (sid,))
+                        if "session_v2" in tables:
+                            conn.execute("DELETE FROM session_v2 WHERE id = ?", (sid,))
+                        if "part" in tables:
+                            conn.execute("DELETE FROM part WHERE session_id = ?", (sid,))
+                        if "message" in tables:
+                            conn.execute("DELETE FROM message WHERE session_id = ?", (sid,))
+                        if "session" in tables:
+                            conn.execute("DELETE FROM session WHERE id = ?", (sid,))
+            finally:
+                conn.close()
+
         return results

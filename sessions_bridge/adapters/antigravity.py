@@ -24,6 +24,7 @@ from ..import_pipeline import (
     is_non_project_cwd,
     is_path_within_workspace,
     prepare_sessions_for_target,
+    remove_path,
     resolve_project_workspace_root,
 )
 from ..model import (
@@ -36,6 +37,8 @@ from ..model import (
     strip_harness_boilerplate,
 )
 from .base import (
+    DeleteOptions,
+    DeleteResult,
     HarnessAdapter,
     HarnessStatus,
     ImportOptions,
@@ -460,6 +463,43 @@ def _upsert_agyhub_summaries_pb(
     for cid, raw_summary in upserts.items():
         map_entry = _pb_field_str(1, cid) + _pb_field_bytes(2, raw_summary)
         out_chunks.append(_pb_field_bytes(1, map_entry))
+
+    atomic_write_bytes(pb_path, b"".join(out_chunks))
+    return pb_path
+
+
+def _tombstone_agyhub_summaries_pb(
+    ag_root: Path,
+    cids: set[str],
+    *,
+    do_backup: bool = True,
+) -> Optional[Path]:
+    """Remove field 1 entries for cids and record field 2 tombstones in agyhub_summaries_proto.pb."""
+    pb_path = ag_root / "agyhub_summaries_proto.pb"
+    if not pb_path.exists() or not cids:
+        return None
+    if do_backup:
+        backup_file(pb_path)
+
+    out_chunks: list[bytes] = []
+    raw = pb_path.read_bytes()
+    if raw:
+        try:
+            for fn, wt, chunk in _pb_read_fields(raw):
+                if fn in (1, 2) and wt == 2:
+                    entry_cid = _pb_extract_first_string_payload(chunk)
+                    if entry_cid in cids:
+                        continue
+                out_chunks.append(chunk)
+        except Exception:
+            out_chunks = []
+
+    now = time.time()
+    sec = max(0, int(now))
+    nanos = max(0, int((now - sec) * 1_000_000_000))
+    for cid in sorted(cids):
+        tombstone = _pb_field_str(1, cid) + _pb_field_bytes(2, _pb_timestamp(sec, nanos))
+        out_chunks.append(_pb_field_bytes(2, tombstone))
 
     atomic_write_bytes(pb_path, b"".join(out_chunks))
     return pb_path
@@ -1471,3 +1511,153 @@ class AntigravityAdapter(HarnessAdapter):
             return results
 
         raise ValueError(f"Unsupported antigravity import mode: {mode}")
+
+    def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
+        if options.target is not None:
+            roots = [options.target]
+        else:
+            roots = list(discover_antigravity_roots())
+            seen_roots = {r.resolve() for r in roots if r.exists()}
+            for s in sessions:
+                for sf in s.source_files:
+                    p = Path(sf.file_path)
+                    for parent in p.parents:
+                        if parent.name == "brain" and parent.parent.exists():
+                            cand = parent.parent
+                            if cand.resolve() not in seen_roots:
+                                seen_roots.add(cand.resolve())
+                                roots.append(cand)
+                            break
+
+        results: list[DeleteResult] = []
+        db_cleanup: dict[Path, set[str]] = {}
+        pb_cleanup: dict[Path, set[str]] = {}
+
+        for s in sessions:
+            cid = s.session_id
+            targets: list[Path] = []
+            matched_roots: list[Path] = []
+            seen: set[Path] = set()
+
+            for root in roots:
+                if not root.exists():
+                    continue
+                root_matched = False
+                candidates = [
+                    root / "brain" / cid,
+                    root / "conversations" / f"{cid}.pb",
+                    root / "conversations" / f"{cid}.db",
+                    root / "conversations" / f"{cid}.db-wal",
+                    root / "conversations" / f"{cid}.db-shm",
+                    root / "annotations" / f"{cid}.pbtxt",
+                ]
+                for c in candidates:
+                    if c.exists():
+                        rp = c.resolve()
+                        if rp not in seen:
+                            seen.add(rp)
+                            targets.append(c)
+                        root_matched = True
+
+                summary_db = root / "conversation_summaries.db"
+                if summary_db.exists():
+                    try:
+                        conn = sqlite3.connect(f"file:{summary_db}?mode=ro", uri=True, timeout=10.0)
+                        try:
+                            row = conn.execute(
+                                "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?",
+                                (cid,),
+                            ).fetchone()
+                            if row:
+                                root_matched = True
+                        finally:
+                            conn.close()
+                    except Exception:
+                        pass
+
+                if root_matched:
+                    matched_roots.append(root)
+
+            if not targets and not matched_roots:
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=cid,
+                        title=s.title,
+                        status="not_found",
+                        detail=", ".join(str(r) for r in roots) or str(DEFAULT_AGY_DIR),
+                    )
+                )
+                continue
+
+            if options.dry_run:
+                paths = [str(p) for p in targets]
+                for r in matched_roots:
+                    sdb = r / "conversation_summaries.db"
+                    if sdb.exists():
+                        paths.append(str(sdb))
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=cid,
+                        title=s.title,
+                        status="dry_run",
+                        detail=", ".join(paths),
+                        removed_paths=paths,
+                    )
+                )
+                continue
+
+            removed_paths: list[str] = []
+            modes: set[str] = set()
+            for p in targets:
+                ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                if ok:
+                    removed_paths.append(str(p))
+                    modes.add(mode)
+
+            for r in matched_roots:
+                sdb = r / "conversation_summaries.db"
+                if sdb.exists():
+                    db_cleanup.setdefault(sdb, set()).add(cid)
+                pb = r / "agyhub_summaries_proto.pb"
+                if pb.exists():
+                    pb_cleanup.setdefault(r, set()).add(cid)
+
+            status = "trashed" if "trashed" in modes else "deleted"
+            results.append(
+                DeleteResult(
+                    harness=self.name,
+                    session_id=cid,
+                    title=s.title,
+                    status=status,
+                    detail=", ".join(removed_paths) or ", ".join(str(r) for r in matched_roots),
+                    removed_paths=removed_paths,
+                )
+            )
+
+        for sdb, cids in db_cleanup.items():
+            try:
+                if options.backup:
+                    from .t3 import backup_sqlite_db
+                    backup_sqlite_db(sdb)
+                conn = sqlite3.connect(str(sdb), timeout=15.0)
+                try:
+                    with conn:
+                        for cid in cids:
+                            conn.execute(
+                                "DELETE FROM conversation_summaries WHERE conversation_id = ?",
+                                (cid,),
+                            )
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        for ag_root, cids in pb_cleanup.items():
+            try:
+                _tombstone_agyhub_summaries_pb(ag_root, cids, do_backup=options.backup)
+            except Exception:
+                pass
+
+        return results

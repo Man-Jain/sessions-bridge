@@ -26,6 +26,8 @@ from ..model import (
     strip_harness_boilerplate,
 )
 from .base import (
+    DeleteOptions,
+    DeleteResult,
     HarnessAdapter,
     HarnessStatus,
     ImportOptions,
@@ -969,6 +971,111 @@ class T3Adapter(HarnessAdapter):
                         WHERE projection_name = 'thread-projections'
                         """,
                         (max_event_seq, now_iso),
+                    )
+        finally:
+            conn.close()
+
+        return results
+
+    def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
+        db_path = options.target or DEFAULT_T3_DB
+        if db_path.is_dir():
+            db_path = db_path / "statev2.sqlite"
+        if not db_path.exists():
+            return [
+                DeleteResult(
+                    harness=self.name,
+                    session_id=s.session_id,
+                    title=s.title,
+                    status="not_found",
+                    detail=f"Database not found: {db_path}",
+                )
+                for s in sessions
+            ]
+
+        running_note = ""
+        if db_path.resolve() == DEFAULT_T3_DB.resolve() and is_app_process_running(("T3 Code", "t3-code")):
+            running_note = " (note: T3 Code appears to be running)"
+
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        conn.execute("PRAGMA busy_timeout = 10000")
+        results: list[DeleteResult] = []
+        try:
+            has_threads = _has_table(conn, "orchestration_v2_projection_threads")
+            has_events = _has_table(conn, "orchestration_events")
+
+            existing_ids: set[str] = set()
+            for s in sessions:
+                tid = s.session_id
+                found = False
+                if has_threads:
+                    found = bool(
+                        conn.execute(
+                            "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+                            (tid,),
+                        ).fetchone()
+                    )
+                if not found and has_events:
+                    found = bool(
+                        conn.execute(
+                            "SELECT 1 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ? LIMIT 1",
+                            (tid,),
+                        ).fetchone()
+                    )
+                if found:
+                    existing_ids.add(tid)
+
+            if options.dry_run:
+                for s in sessions:
+                    if s.session_id in existing_ids:
+                        results.append(
+                            DeleteResult(
+                                harness=self.name,
+                                session_id=s.session_id,
+                                title=s.title,
+                                status="dry_run",
+                                detail=f"{db_path} (thread_id={s.session_id}){running_note}",
+                                removed_paths=[str(db_path)],
+                            )
+                        )
+                    else:
+                        results.append(
+                            DeleteResult(
+                                harness=self.name,
+                                session_id=s.session_id,
+                                title=s.title,
+                                status="not_found",
+                                detail=str(db_path),
+                            )
+                        )
+                return results
+
+            if existing_ids and options.backup:
+                backup_sqlite_db(db_path)
+
+            with conn:
+                for s in sessions:
+                    if s.session_id not in existing_ids:
+                        results.append(
+                            DeleteResult(
+                                harness=self.name,
+                                session_id=s.session_id,
+                                title=s.title,
+                                status="not_found",
+                                detail=str(db_path),
+                            )
+                        )
+                        continue
+                    _delete_existing_thread(conn, s.session_id)
+                    results.append(
+                        DeleteResult(
+                            harness=self.name,
+                            session_id=s.session_id,
+                            title=s.title,
+                            status="deleted",
+                            detail=f"{db_path}{running_note}",
+                            removed_paths=[str(db_path)],
+                        )
                     )
         finally:
             conn.close()

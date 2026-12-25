@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from ..import_pipeline import atomic_write_text, prepare_sessions_for_target
+from ..import_pipeline import atomic_write_text, backup_file, prepare_sessions_for_target, remove_path
 from ..model import (
     ChatMessage,
     Session,
@@ -19,6 +19,8 @@ from ..model import (
     strip_harness_boilerplate,
 )
 from .base import (
+    DeleteOptions,
+    DeleteResult,
     HarnessAdapter,
     HarnessStatus,
     ImportOptions,
@@ -493,5 +495,106 @@ class ClaudeAdapter(HarnessAdapter):
                     detail=str(out_file),
                 )
             )
+
+        return results
+
+    def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
+        if options.target is not None:
+            projects_dir = (
+                options.target / "projects"
+                if (options.target / "projects").exists()
+                else options.target
+            )
+        else:
+            projects_dir = DEFAULT_CLAUDE_PROJECTS_DIR
+
+        files_by_sid: dict[str, list[Path]] = {}
+        if projects_dir.exists():
+            for p in self._discover_files(projects_dir):
+                files_by_sid.setdefault(p.stem, []).append(p)
+
+        results: list[DeleteResult] = []
+        index_cleanup: dict[Path, set[str]] = {}
+
+        for s in sessions:
+            sid = s.session_id
+            candidates: list[Path] = []
+            seen: set[Path] = set()
+            for sf in s.source_files:
+                p = Path(sf.file_path)
+                if p.exists() and p.suffix == ".jsonl":
+                    rp = p.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        candidates.append(p)
+            for p in files_by_sid.get(sid, []):
+                rp = p.resolve()
+                if rp not in seen and p.exists():
+                    seen.add(rp)
+                    candidates.append(p)
+
+            if not candidates:
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=sid,
+                        title=s.title,
+                        status="not_found",
+                        detail=str(projects_dir),
+                    )
+                )
+                continue
+
+            if options.dry_run:
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=sid,
+                        title=s.title,
+                        status="dry_run",
+                        detail=", ".join(str(p) for p in candidates),
+                        removed_paths=[str(p) for p in candidates],
+                    )
+                )
+                continue
+
+            removed_paths: list[str] = []
+            modes: set[str] = set()
+            for p in candidates:
+                index_cleanup.setdefault(p.parent, set()).add(sid)
+                ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                if ok:
+                    removed_paths.append(str(p))
+                    modes.add(mode)
+
+            status = "trashed" if modes == {"trashed"} else ("deleted" if removed_paths else "not_found")
+            results.append(
+                DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status=status,
+                    detail=", ".join(removed_paths),
+                    removed_paths=removed_paths,
+                )
+            )
+
+        for proj_dir, removed_sids in index_cleanup.items():
+            idx_path = proj_dir / "sessions-index.json"
+            if not idx_path.exists():
+                continue
+            try:
+                loaded = json.loads(idx_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
+                    before = len(loaded["entries"])
+                    loaded["entries"] = [
+                        e for e in loaded["entries"] if e.get("sessionId") not in removed_sids
+                    ]
+                    if len(loaded["entries"]) != before:
+                        if options.backup:
+                            backup_file(idx_path)
+                        atomic_write_text(idx_path, json.dumps(loaded, indent=2, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
 
         return results

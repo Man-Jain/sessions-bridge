@@ -98,6 +98,9 @@ private struct DetailHeader: View {
                 IconButton(icon: "square.on.square", label: "Copy as Markdown (⇧⌘C)") { vm.copyTranscript() }
                     .disabled(vm.sessionDetail == nil)
                 if vm.checkedSessionIDs.isEmpty {
+                    if case .exportedFolder = vm.selection {} else {
+                        IconButton(icon: "trash", label: "Delete session…") { vm.showDeleteSheet = true }
+                    }
                     Button("Export…") { vm.showExportSheet = true }
                         .buttonStyle(SBButtonStyle())
                         .help("Export this session (⌘E)")

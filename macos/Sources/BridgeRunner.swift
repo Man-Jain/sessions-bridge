@@ -265,4 +265,31 @@ final class BridgeRunner {
             throw BridgeError.decodeFailed(error.localizedDescription)
         }
     }
+
+    func deleteSessions(
+        harnesses: [String],
+        sessionIds: [String],
+        dryRun: Bool,
+        permanent: Bool
+    ) async throws -> DeleteResponse {
+        var args = ["delete", "--json", "--from", harnesses.joined(separator: ",")]
+        for sid in sessionIds {
+            args += ["--session-id", sid]
+        }
+        if dryRun {
+            args.append("--dry-run")
+        } else {
+            args.append("--yes")
+        }
+        if permanent {
+            args.append("--permanent")
+        }
+
+        let data = try await run(arguments: args)
+        do {
+            return try JSONDecoder().decode(DeleteResponse.self, from: data)
+        } catch {
+            throw BridgeError.decodeFailed(error.localizedDescription)
+        }
+    }
 }
