@@ -23,6 +23,14 @@ final class BridgeRunner {
     private init() {}
 
     func resolvePythonExecutable() -> String {
+        if let resURL = Bundle.main.resourceURL {
+            for rel in ["python/bin/python3", "python/bin/python3.14"] {
+                let bundled = resURL.appendingPathComponent(rel).path
+                if FileManager.default.isExecutableFile(atPath: bundled) {
+                    return bundled
+                }
+            }
+        }
         let candidates = [
             "/Library/Frameworks/Python.framework/Versions/3.15/bin/python3",
             "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
@@ -69,10 +77,10 @@ final class BridgeRunner {
             let process = Process()
             if pythonPath == "/usr/bin/env" {
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                process.arguments = ["python3", "-B", scriptURL.path] + arguments
+                process.arguments = ["python3", "-B", "-s", scriptURL.path] + arguments
             } else {
                 process.executableURL = URL(fileURLWithPath: pythonPath)
-                process.arguments = ["-B", scriptURL.path] + arguments
+                process.arguments = ["-B", "-s", scriptURL.path] + arguments
             }
             process.currentDirectoryURL = workingDir
 
@@ -81,6 +89,9 @@ final class BridgeRunner {
             env["PATH"] = extraPaths + (env["PATH"].map { ":\($0)" } ?? "")
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONNOUSERSITE"] = "1"
+            env.removeValue(forKey: "PYTHONPATH")
+            env.removeValue(forKey: "PYTHONHOME")
             process.environment = env
 
             let stdoutPipe = Pipe()

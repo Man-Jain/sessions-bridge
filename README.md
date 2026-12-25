@@ -57,7 +57,7 @@ ditto macos/build/SessionsBridge.app /Applications/SessionsBridge.app
 > xattr -cr /Applications/SessionsBridge.app
 > ```
 
-The built `.app` bundles `sessions_bridge` inside `Contents/Resources` so it runs standalone and provides:
+The built `.app` (and downloadable `.dmg`) bundles both `sessions_bridge` and a standalone Python 3.14 runtime inside `Contents/Resources` so **no Python installation is required** to run the Mac app, and it provides:
 - Sidebar listing all detected harnesses, with a bar showing how your sessions are spread across them (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Cursor / Grok Build`, `OpenCode`) + external exported folders.
 - Session list grouped by date, with instant search, arrow-key navigation, and multi-select (click a badge, ⌘-click, ⇧-click, or Space).
 - Transcript reader that folds each run of tool calls and reasoning into one line, renders Markdown (including tables), and has a rail on the right edge for jumping between your prompts.
