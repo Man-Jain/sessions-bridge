@@ -8,6 +8,7 @@ from pathlib import Path
 
 from sessions_bridge import (
     ChatMessage,
+    DeleteOptions,
     ImportOptions,
     LoadOptions,
     Session,
@@ -1397,6 +1398,476 @@ class SessionsBridgeTests(unittest.TestCase):
             loaded_cur = cursor.load_sessions(LoadOptions(source=grok_dir))
             self.assertEqual(len(loaded_cur), 1)
             self.assertEqual(loaded_cur[0].cwd, real_hyphen_proj)
+
+    def test_delete_sessions_across_all_six_harnesses(self) -> None:
+        from sessions_bridge.adapters.antigravity import (
+            _pb_extract_first_string_payload,
+            _pb_read_fields,
+        )
+
+        sample = _sample_session(source_harness="codex", sid="del-test-0001")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trash = root / "trash"
+
+            # 1. Claude Code: import -> sibling <sid>/ dir -> dry_run -> trash delete -> verify index & sibling cleaned
+            claude_home = root / "claude"
+            claude = get_adapter("claude")
+            claude.import_sessions([sample], ImportOptions(target=claude_home, backup=False))
+            loaded = claude.load_sessions(LoadOptions(source=claude_home / "projects"))
+            self.assertEqual(len(loaded), 1)
+            cl_sid = loaded[0].session_id
+            cl_jsonl = Path(loaded[0].source_files[0].file_path)
+            cl_sib_dir = cl_jsonl.parent / cl_sid
+            (cl_sib_dir / "subagents").mkdir(parents=True)
+            (cl_sib_dir / "custom-title.json").write_text('{"title":"Custom"}\n', encoding="utf-8")
+            (cl_sib_dir / "subagents" / "agent-1.jsonl").write_text("{}\n", encoding="utf-8")
+
+            dry = claude.delete_sessions(loaded, DeleteOptions(target=claude_home, dry_run=True, trash_dir=trash))
+            self.assertEqual(dry[0].status, "dry_run")
+            self.assertIn(str(cl_jsonl), dry[0].removed_paths)
+            self.assertIn(str(cl_sib_dir), dry[0].removed_paths)
+            self.assertEqual(len(claude.load_sessions(LoadOptions(source=claude_home / "projects"))), 1)
+
+            deleted = claude.delete_sessions(loaded, DeleteOptions(target=claude_home, backup=False, trash_dir=trash))
+            self.assertEqual(deleted[0].status, "trashed")
+            self.assertFalse(cl_jsonl.exists())
+            self.assertFalse(cl_sib_dir.exists())
+            self.assertEqual(len(claude.load_sessions(LoadOptions(source=claude_home / "projects"))), 0)
+            self.assertTrue((trash / cl_jsonl.name).exists())
+            self.assertTrue((trash / cl_sid).is_dir())
+            # Verify sessions-index.json cleaned
+            idx_files = list((claude_home / "projects").rglob("sessions-index.json"))
+            self.assertTrue(idx_files)
+            idx_data = json.loads(idx_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(idx_data["entries"], [])
+            # Deleting again reports not_found
+            again = claude.delete_sessions(loaded, DeleteOptions(target=claude_home, backup=False, trash_dir=trash))
+            self.assertEqual(again[0].status, "not_found")
+
+            # 2. Codex: import -> dry_run -> trash delete -> verify index, global state & removed_paths (no sqlite DB)
+            codex_home = root / "codex"
+            codex = get_adapter("codex")
+            codex.import_sessions([sample], ImportOptions(target=codex_home, backup=False))
+            loaded_cdx = codex.load_sessions(LoadOptions(source=codex_home / "sessions"))
+            self.assertEqual(len(loaded_cdx), 1)
+            cdx_sid = loaded_cdx[0].session_id
+            cdx_state_db = codex_home / "state_5.sqlite"
+            cdx_conn = sqlite3.connect(str(cdx_state_db))
+            cdx_conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY)")
+            cdx_conn.execute("INSERT INTO threads (id) VALUES (?)", (cdx_sid,))
+            cdx_conn.commit()
+            cdx_conn.close()
+            dry_cdx = codex.delete_sessions(loaded_cdx, DeleteOptions(target=codex_home, dry_run=True, trash_dir=trash))
+            self.assertEqual(dry_cdx[0].status, "dry_run")
+            self.assertNotIn(str(cdx_state_db), dry_cdx[0].removed_paths)
+            res_cdx = codex.delete_sessions(loaded_cdx, DeleteOptions(target=codex_home, backup=False, trash_dir=trash))
+            self.assertEqual(res_cdx[0].status, "trashed")
+            self.assertNotIn(str(cdx_state_db), res_cdx[0].removed_paths)
+            self.assertEqual(len(codex.load_sessions(LoadOptions(source=codex_home / "sessions"))), 0)
+            idx_text = (codex_home / "session_index.jsonl").read_text(encoding="utf-8").strip()
+            self.assertEqual(idx_text, "")
+            cdx_conn = sqlite3.connect(str(cdx_state_db))
+            self.assertEqual(cdx_conn.execute("SELECT COUNT(*) FROM threads WHERE id = ?", (cdx_sid,)).fetchone()[0], 0)
+            cdx_conn.close()
+
+            # 3. Cursor & Grok Build daemon: import -> trash delete -> verify data.sqlite execConfig cleaned & backed up
+            cursor_dir = root / "cursor_projects"
+            cursor = get_adapter("cursor")
+            cursor.import_sessions([sample], ImportOptions(target=cursor_dir, backup=False))
+            loaded_cur = cursor.load_sessions(LoadOptions(source=cursor_dir))
+            self.assertEqual(len(loaded_cur), 1)
+            res_cur = cursor.delete_sessions(loaded_cur, DeleteOptions(target=cursor_dir, backup=False, trash_dir=trash))
+            self.assertEqual(res_cur[0].status, "trashed")
+            self.assertEqual(len(cursor.load_sessions(LoadOptions(source=cursor_dir))), 0)
+
+            grok_dir = root / "grok_daemon"
+            cursor.import_sessions([sample], ImportOptions(target=grok_dir, backup=False))
+            loaded_grok = cursor.load_sessions(LoadOptions(source=grok_dir))
+            self.assertEqual(len(loaded_grok), 1)
+            grok_sid = loaded_grok[0].session_id
+            grok_data_db = grok_dir / "data.sqlite"
+            self.assertTrue(grok_data_db.exists())
+            gconn = sqlite3.connect(str(grok_data_db))
+            self.assertEqual(
+                gconn.execute(
+                    "SELECT COUNT(*) FROM ItemTable WHERE key = ?",
+                    (f"agentHostDaemon:execConfig:{grok_sid}",),
+                ).fetchone()[0],
+                1,
+            )
+            gconn.close()
+            res_grok = cursor.delete_sessions(loaded_grok, DeleteOptions(target=grok_dir, backup=True, trash_dir=trash))
+            self.assertEqual(res_grok[0].status, "trashed")
+            self.assertEqual(len(cursor.load_sessions(LoadOptions(source=grok_dir))), 0)
+            self.assertTrue(list(grok_dir.glob("data.sqlite.bak-*")))
+            gconn = sqlite3.connect(str(grok_data_db))
+            self.assertEqual(
+                gconn.execute(
+                    "SELECT COUNT(*) FROM ItemTable WHERE key = ?",
+                    (f"agentHostDaemon:execConfig:{grok_sid}",),
+                ).fetchone()[0],
+                0,
+            )
+            gconn.close()
+
+            # 4. Antigravity: seed conversations_fts + import -> trash delete -> verify brain/conv, summary, conversations_fts, conversation_parents & pb tombstone
+            ag_root = root / "antigravity"
+            ag_root.mkdir(parents=True, exist_ok=True)
+            ag_sdb = ag_root / "conversation_summaries.db"
+            aconn = sqlite3.connect(str(ag_sdb))
+            aconn.executescript(
+                """
+                CREATE VIRTUAL TABLE conversations_fts USING fts5(
+                    conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED,
+                    chunk_last_step UNINDEXED, last_modified_time UNINDEXED, step_count UNINDEXED,
+                    last_step_created_at UNINDEXED, archived UNINDEXED,
+                    user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED,
+                    title, workspace, project, user_body, agent_body
+                );
+                CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT);
+                """
+            )
+            aconn.close()
+            ag = get_adapter("antigravity")
+            ag.import_sessions([sample], ImportOptions(target=ag_root, backup=False))
+            loaded_ag = ag.load_sessions(LoadOptions(source=ag_root))
+            self.assertEqual(len(loaded_ag), 1)
+            cid = loaded_ag[0].session_id
+            aconn = sqlite3.connect(str(ag_sdb))
+            aconn.execute("INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)", (cid, "parent-1"))
+            aconn.execute("INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)", ("child-1", cid))
+            aconn.commit()
+            self.assertGreaterEqual(
+                aconn.execute("SELECT COUNT(*) FROM conversations_fts WHERE conversation_id = ?", (cid,)).fetchone()[0],
+                1,
+            )
+            aconn.close()
+
+            dry_ag = ag.delete_sessions(loaded_ag, DeleteOptions(target=ag_root, dry_run=True, trash_dir=trash))
+            self.assertEqual(dry_ag[0].status, "dry_run")
+            self.assertNotIn(str(ag_sdb), dry_ag[0].removed_paths)
+            res_ag = ag.delete_sessions(loaded_ag, DeleteOptions(target=ag_root, backup=False, trash_dir=trash))
+            self.assertEqual(res_ag[0].status, "trashed")
+            self.assertNotIn(str(ag_sdb), res_ag[0].removed_paths)
+            self.assertEqual(len(ag.load_sessions(LoadOptions(source=ag_root))), 0)
+            self.assertFalse((ag_root / "brain" / cid).exists())
+            aconn = sqlite3.connect(str(ag_sdb))
+            self.assertEqual(
+                aconn.execute("SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id = ?", (cid,)).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                aconn.execute("SELECT COUNT(*) FROM conversations_fts WHERE conversation_id = ?", (cid,)).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                aconn.execute(
+                    "SELECT COUNT(*) FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?",
+                    (cid, cid),
+                ).fetchone()[0],
+                0,
+            )
+            aconn.close()
+            pb_fields = _pb_read_fields((ag_root / "agyhub_summaries_proto.pb").read_bytes())
+            active_cids = [_pb_extract_first_string_payload(c) for fn, wt, c in pb_fields if fn == 1 and wt == 2]
+            tomb_cids = [_pb_extract_first_string_payload(c) for fn, wt, c in pb_fields if fn == 2 and wt == 2]
+            self.assertNotIn(cid, active_cids)
+            self.assertIn(cid, tomb_cids)
+
+            # 5. OpenCode (SQLite): import -> backup + delete -> verify rows, event_sequence gone, backup exists & removed_paths excludes DB
+            oc_dir = root / "opencode"
+            oc_db = oc_dir / "opencode.db"
+            oc = get_adapter("opencode")
+            oc.import_sessions([sample], ImportOptions(target=oc_db, backup=False))
+            loaded_oc = oc.load_sessions(LoadOptions(source=oc_db))
+            self.assertEqual(len(loaded_oc), 1)
+            oc_sid = loaded_oc[0].session_id
+            oconn = sqlite3.connect(str(oc_db))
+            self.assertEqual(
+                oconn.execute("SELECT COUNT(*) FROM event_sequence WHERE aggregate_id = ?", (oc_sid,)).fetchone()[0],
+                1,
+            )
+            oconn.close()
+            res_oc = oc.delete_sessions(loaded_oc, DeleteOptions(target=oc_db, backup=True, trash_dir=trash))
+            self.assertEqual(res_oc[0].status, "deleted")
+            self.assertEqual(res_oc[0].removed_paths, [])
+            self.assertIn(str(oc_db), res_oc[0].detail)
+            self.assertEqual(len(oc.load_sessions(LoadOptions(source=oc_db))), 0)
+            self.assertTrue(list(oc_dir.glob("opencode.db.bak-*")))
+            oconn = sqlite3.connect(str(oc_db))
+            self.assertEqual(
+                oconn.execute("SELECT COUNT(*) FROM event_sequence WHERE aggregate_id = ?", (oc_sid,)).fetchone()[0],
+                0,
+            )
+            oconn.close()
+
+            # 6. T3 Code (SQLite): build minimal schema -> import -> backup + delete -> verify gone & removed_paths excludes DB
+            t3_dir = root / "t3"
+            t3_dir.mkdir(parents=True)
+            t3_db = t3_dir / "statev2.sqlite"
+            conn = sqlite3.connect(str(t3_db))
+            conn.executescript(
+                """
+                CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    scripts_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    deleted_at TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    default_provider TEXT NOT NULL,
+                    runtime_mode TEXT NOT NULL,
+                    interaction_mode TEXT NOT NULL,
+                    active_provider_thread_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    deleted_at TEXT,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_messages (
+                    message_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT,
+                    node_id TEXT,
+                    role TEXT NOT NULL,
+                    streaming INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_turn_items (
+                    turn_item_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    run_id TEXT,
+                    node_id TEXT,
+                    provider_thread_id TEXT,
+                    provider_turn_id TEXT,
+                    parent_item_id TEXT,
+                    ordinal INTEGER NOT NULL DEFAULT 0,
+                    type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_thread_item_counts (
+                    thread_id TEXT PRIMARY KEY,
+                    item_count INTEGER NOT NULL
+                );
+                CREATE TABLE orchestration_v2_projection_turn_item_counts (
+                    thread_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    item_count INTEGER NOT NULL,
+                    PRIMARY KEY (thread_id, turn_id)
+                );
+                """
+            )
+            conn.close()
+            t3 = get_adapter("t3")
+            t3.import_sessions([sample], ImportOptions(target=t3_db, backup=False))
+            loaded_t3 = t3.load_sessions(LoadOptions(source=t3_db))
+            self.assertEqual(len(loaded_t3), 1)
+            dry_t3 = t3.delete_sessions(loaded_t3, DeleteOptions(target=t3_db, dry_run=True))
+            self.assertEqual(dry_t3[0].removed_paths, [])
+            self.assertIn(str(t3_db), dry_t3[0].detail)
+            res_t3 = t3.delete_sessions(loaded_t3, DeleteOptions(target=t3_db, backup=True))
+            self.assertEqual(res_t3[0].status, "deleted")
+            self.assertEqual(res_t3[0].removed_paths, [])
+            self.assertEqual(len(t3.load_sessions(LoadOptions(source=t3_db))), 0)
+            self.assertTrue(list(t3_dir.glob("statev2.sqlite.bak-*")))
+
+    def test_delete_error_reporting_and_single_file_source(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        sample = _sample_session(source_harness="codex", sid="del-err-0001")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trash = root / "trash"
+
+            # 1. Locked/failing SQLite DB returns status="error" instead of crashing or silently succeeding
+            oc_db = root / "opencode" / "opencode.db"
+            oc = get_adapter("opencode")
+            oc.import_sessions([sample], ImportOptions(target=oc_db, backup=False))
+            loaded_oc = oc.load_sessions(LoadOptions(source=oc_db))
+            self.assertEqual(len(loaded_oc), 1)
+
+            real_connect = sqlite3.connect
+
+            def _fail_write_connect(target, *args, **kwargs):
+                if "?mode=ro" not in str(target):
+                    raise sqlite3.OperationalError("database is locked")
+                return real_connect(target, *args, **kwargs)
+
+            with mock.patch("sessions_bridge.adapters.other.sqlite3.connect", side_effect=_fail_write_connect):
+                res_oc = oc.delete_sessions(loaded_oc, DeleteOptions(target=oc_db, backup=False, trash_dir=trash))
+            self.assertEqual(res_oc[0].status, "error")
+            self.assertIn("database is locked", res_oc[0].error or "")
+
+            # Verify CLI exits non-zero (1) when delete results contain status="error"
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch("sessions_bridge.adapters.other.sqlite3.connect", side_effect=_fail_write_connect),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                rc = cli_main(
+                    [
+                        "delete",
+                        "--from",
+                        "opencode",
+                        "--source",
+                        str(oc_db),
+                        "--session-id",
+                        loaded_oc[0].session_id,
+                        "--yes",
+                        "--no-backup",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["summary"].get("error"), 1)
+
+            # 2. Grok data.sqlite cleanup error surfaces as status="error" instead of silent success
+            grok_dir = root / "grok_err"
+            cursor = get_adapter("cursor")
+            cursor.import_sessions([sample], ImportOptions(target=grok_dir, backup=False))
+            loaded_grok = cursor.load_sessions(LoadOptions(source=grok_dir))
+            with mock.patch(
+                "sessions_bridge.adapters.cursor.sqlite3.connect",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ):
+                res_grok = cursor.delete_sessions(loaded_grok, DeleteOptions(target=grok_dir, backup=False, trash_dir=trash))
+            self.assertEqual(res_grok[0].status, "error")
+            self.assertIn("data.sqlite", res_grok[0].error or "")
+
+            # 3. Antigravity conversation_summaries.db cleanup error surfaces as status="error"
+            ag_root = root / "ag_err"
+            ag = get_adapter("antigravity")
+            ag.import_sessions([sample], ImportOptions(target=ag_root, backup=False))
+            loaded_ag = ag.load_sessions(LoadOptions(source=ag_root))
+            with mock.patch("sessions_bridge.adapters.antigravity.sqlite3.connect", side_effect=_fail_write_connect):
+                res_ag = ag.delete_sessions(loaded_ag, DeleteOptions(target=ag_root, backup=False, trash_dir=trash))
+            self.assertEqual(res_ag[0].status, "error")
+            self.assertIn("conversation_summaries.db", res_ag[0].error or "")
+
+            # 4. T3 SQLite write error returns status="error" instead of raising mid-batch
+            t3_db = root / "t3_err" / "statev2.sqlite"
+            t3_db.parent.mkdir(parents=True)
+            t3_db.write_bytes(b"")
+            t3 = get_adapter("t3")
+            with mock.patch(
+                "sessions_bridge.adapters.t3.sqlite3.connect",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ):
+                res_t3 = t3.delete_sessions([sample], DeleteOptions(target=t3_db, backup=False))
+            self.assertEqual(res_t3[0].status, "error")
+            self.assertIn("database is locked", res_t3[0].error or "")
+
+            # 5. CLI --source pointing to a single .jsonl file deletes cleanly without treating the file as a dir root
+            claude_home = root / "claude_single_file"
+            claude = get_adapter("claude")
+            claude.import_sessions([sample], ImportOptions(target=claude_home, backup=False))
+            loaded_cl = claude.load_sessions(LoadOptions(source=claude_home / "projects"))
+            single_file = Path(loaded_cl[0].source_files[0].file_path)
+            self.assertTrue(single_file.is_file())
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = cli_main(
+                    [
+                        "delete",
+                        "--from",
+                        "claude",
+                        "--source",
+                        str(single_file),
+                        "--yes",
+                        "--permanent",
+                        "--no-backup",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(single_file.exists())
+
+    def test_delete_cli_guardrails_and_permanent_flag(self) -> None:
+        import contextlib
+        import io
+
+        sample = _sample_session(source_harness="codex", sid="del-cli-0001")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claude_home = root / "claude"
+            claude = get_adapter("claude")
+            claude.import_sessions([sample], ImportOptions(target=claude_home, backup=False))
+            loaded = claude.load_sessions(LoadOptions(source=claude_home / "projects"))
+            self.assertEqual(len(loaded), 1)
+            sid = loaded[0].session_id
+
+            # 1. Refuses without filter (even with --yes)
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = cli_main(["delete", "--from", "claude", "--yes"])
+            self.assertEqual(rc, 2)
+
+            # 2. Refuses non-interactive --json without --yes
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                rc = cli_main(
+                    ["delete", "--from", "claude", "--source", str(claude_home / "projects"), "--session-id", sid, "--json"]
+                )
+            self.assertEqual(rc, 2)
+
+            # 3. --dry-run succeeds without deleting
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = cli_main(
+                    [
+                        "delete",
+                        "--from",
+                        "claude",
+                        "--source",
+                        str(claude_home / "projects"),
+                        "--session-id",
+                        sid,
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["summary"].get("dry_run"), 1)
+            self.assertEqual(len(claude.load_sessions(LoadOptions(source=claude_home / "projects"))), 1)
+
+            # 4. --yes --permanent deletes permanently
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = cli_main(
+                    [
+                        "delete",
+                        "--from",
+                        "claude",
+                        "--source",
+                        str(claude_home / "projects"),
+                        "--session-id",
+                        sid,
+                        "--yes",
+                        "--permanent",
+                        "--no-backup",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["summary"].get("deleted"), 1)
+            self.assertEqual(len(claude.load_sessions(LoadOptions(source=claude_home / "projects"))), 0)
 
 
 if __name__ == "__main__":

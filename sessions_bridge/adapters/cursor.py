@@ -14,6 +14,7 @@ from ..import_pipeline import (
     atomic_write_text,
     is_non_project_cwd,
     prepare_sessions_for_target,
+    remove_path,
     resolve_project_workspace_root,
 )
 from ..model import (
@@ -26,6 +27,8 @@ from ..model import (
     strip_harness_boilerplate,
 )
 from .base import (
+    DeleteOptions,
+    DeleteResult,
     HarnessAdapter,
     HarnessStatus,
     ImportOptions,
@@ -893,5 +896,145 @@ class CursorAdapter(HarnessAdapter):
                     detail=detail,
                 )
             )
+
+        return results
+
+    def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
+        daemon_dirs_by_sid: dict[str, list[Path]] = {}
+        transcript_targets_by_sid: dict[str, list[Path]] = {}
+
+        if options.target is not None:
+            for d in self._discover_daemon_dirs(options.target):
+                daemon_dirs_by_sid.setdefault(d.name, []).append(d)
+            for f in self._discover_transcript_files(options.target):
+                sid = f.parent.name
+                transcript_targets_by_sid.setdefault(sid, []).append(f.parent if f.parent.name == sid else f)
+        else:
+            for d in self._discover_daemon_dirs(DEFAULT_GROK_DAEMON_SESSIONS):
+                daemon_dirs_by_sid.setdefault(d.name, []).append(d)
+            for f in self._discover_transcript_files(DEFAULT_CURSOR_PROJECTS_DIR):
+                sid = f.parent.name
+                transcript_targets_by_sid.setdefault(sid, []).append(f.parent if f.parent.name == sid else f)
+
+        results: list[DeleteResult] = []
+        results_by_sid: dict[str, list[DeleteResult]] = {}
+        daemon_dbs_to_clean: dict[Path, set[str]] = {}
+
+        for s in sessions:
+            sid = s.session_id
+            targets: list[Path] = []
+            seen: set[Path] = set()
+
+            def _add(p: Path) -> None:
+                if not p.exists():
+                    return
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    targets.append(p)
+
+            for d in daemon_dirs_by_sid.get(sid, []):
+                _add(d)
+            for t in transcript_targets_by_sid.get(sid, []):
+                _add(t)
+            for sf in s.source_files:
+                p = Path(sf.file_path)
+                if not p.exists():
+                    continue
+                if p.name == "session.sqlite" and p.parent.name == sid:
+                    _add(p.parent)
+                elif p.parent.name == sid and p.parent.parent.name == "agent-transcripts":
+                    _add(p.parent)
+                else:
+                    _add(p)
+
+            if not targets:
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status="not_found",
+                    detail=str(options.target or DEFAULT_CURSOR_PROJECTS_DIR),
+                )
+                results.append(res)
+                continue
+
+            if options.dry_run:
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=sid,
+                        title=s.title,
+                        status="dry_run",
+                        detail=", ".join(str(p) for p in targets),
+                        removed_paths=[str(p) for p in targets],
+                    )
+                )
+                continue
+
+            removed_paths: list[str] = []
+            modes: set[str] = set()
+            errs: list[str] = []
+            for p in targets:
+                if p.is_dir() and (p / "session.sqlite").exists():
+                    daemon_root = p.parent.parent if p.parent.name == "sessions" else p.parent
+                    daemon_db = daemon_root / "data.sqlite"
+                    if daemon_db.exists():
+                        daemon_dbs_to_clean.setdefault(daemon_db, set()).add(sid)
+                try:
+                    ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                    if ok:
+                        removed_paths.append(str(p))
+                        modes.add(mode)
+                except Exception as exc:
+                    errs.append(f"{p}: {exc}")
+
+            if errs:
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status="error",
+                    detail=", ".join(removed_paths),
+                    removed_paths=removed_paths,
+                    error="; ".join(errs),
+                )
+            else:
+                status = "trashed" if modes == {"trashed"} else ("deleted" if removed_paths else "not_found")
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status=status,
+                    detail=", ".join(removed_paths),
+                    removed_paths=removed_paths,
+                )
+            results.append(res)
+            results_by_sid.setdefault(sid, []).append(res)
+
+        for daemon_db, sids in daemon_dbs_to_clean.items():
+            if not daemon_db.exists():
+                continue
+            try:
+                if options.backup:
+                    from .t3 import backup_sqlite_db
+                    backup_sqlite_db(daemon_db)
+                conn = sqlite3.connect(str(daemon_db), timeout=15.0)
+                conn.execute("PRAGMA busy_timeout = 10000")
+                try:
+                    with conn:
+                        for sid in sids:
+                            conn.execute(
+                                "DELETE FROM ItemTable WHERE key = ?",
+                                (f"agentHostDaemon:execConfig:{sid}",),
+                            )
+                finally:
+                    conn.close()
+            except Exception as exc:
+                err_msg = f"Failed to clean {daemon_db.name}: {exc}"
+                for sid in sids:
+                    for res in results_by_sid.get(sid, []):
+                        res.status = "error"
+                        res.error = f"{res.error}; {err_msg}" if res.error else err_msg
 
         return results

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -665,6 +666,45 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def atomic_write_text(path: Path, text: str) -> None:
     atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def remove_path(
+    path: Path,
+    *,
+    permanent: bool = False,
+    trash_dir: Optional[Path] = None,
+) -> tuple[bool, str]:
+    """Remove a file or directory, moving to macOS Trash by default unless permanent=True.
+
+    Returns (removed, mode) where mode is 'trashed', 'deleted', or ''.
+    """
+    if not path.exists() and not path.is_symlink():
+        return False, ""
+
+    use_trash = (not permanent) and (trash_dir is not None or sys.platform == "darwin")
+    if use_trash:
+        target_trash = trash_dir if trash_dir is not None else (Path.home() / ".Trash")
+        target_trash.mkdir(parents=True, exist_ok=True)
+        dest = target_trash / path.name
+        if dest.exists() or dest.is_symlink():
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            stem = path.stem if not path.is_dir() else path.name
+            suffix = path.suffix if not path.is_dir() else ""
+            counter = 1
+            while True:
+                cand_name = f"{stem}_{ts}_{counter}{suffix}"
+                dest = target_trash / cand_name
+                if not dest.exists() and not dest.is_symlink():
+                    break
+                counter += 1
+        shutil.move(str(path), str(dest))
+        return True, "trashed"
+
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+    return True, "deleted"
 
 
 def is_app_process_running(patterns: tuple[str, ...]) -> bool:

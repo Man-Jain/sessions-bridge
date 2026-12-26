@@ -178,6 +178,23 @@ struct ImportResponse: Codable {
     let results: [ImportResultDTO]
 }
 
+struct DeleteResultDTO: Codable, Identifiable {
+    let harness: String
+    let session_id: String
+    let title: String
+    let status: String
+    let detail: String
+    let removed_paths: [String]
+    let error: String?
+
+    var id: String { "\(harness)-\(session_id)" }
+}
+
+struct DeleteResponse: Codable {
+    let summary: [String: Int]
+    let results: [DeleteResultDTO]
+}
+
 enum SidebarSelection: Hashable {
     case allHarnesses
     case harness(String)

@@ -1,5 +1,13 @@
 from .adapters import ALL_ADAPTERS, detect_all_harnesses, get_adapter, list_adapters
-from .adapters.base import HarnessAdapter, HarnessStatus, ImportOptions, ImportResult, LoadOptions
+from .adapters.base import (
+    DeleteOptions,
+    DeleteResult,
+    HarnessAdapter,
+    HarnessStatus,
+    ImportOptions,
+    ImportResult,
+    LoadOptions,
+)
 from .exporters import export_sessions, parse_exported_chat, render_json, render_markdown, render_plaintext
 from .model import (
     ChatMessage,
@@ -17,6 +25,8 @@ __all__ = [
     "ALL_ADAPTERS",
     "ChatMessage",
     "CodexSession",
+    "DeleteOptions",
+    "DeleteResult",
     "HarnessAdapter",
     "HarnessStatus",
     "ImportOptions",

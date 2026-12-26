@@ -61,7 +61,7 @@ The built `.app` (and downloadable `.dmg`) bundles both `sessions_bridge` and a 
 - Sidebar listing all detected harnesses, with a bar showing how your sessions are spread across them (`Codex`, `Claude Code`, `Antigravity`, `T3 Code`, `Cursor / Grok Build`, `OpenCode`) + external exported folders.
 - Session list grouped by date, with instant search, arrow-key navigation, and multi-select (click a badge, ⌘-click, ⇧-click, or Space).
 - Transcript reader that folds each run of tool calls and reasoning into one line, renders Markdown (including tables), and has a rail on the right edge for jumping between your prompts.
-- Export sheet, and a Migrate sheet that previews what will change before writing anything, with T3 provider and Antigravity mode options and running-app warnings (quit Antigravity / T3 Code / OpenCode cleanly before importing).
+- Export sheet, a Migrate sheet that previews what will change before writing anything, and a Delete confirmation sheet (with dry-run preview, macOS Trash support, automatic SQLite backups, and running-app warnings — quit Antigravity / T3 Code / OpenCode cleanly before modifying their stores).
 - Migrate to several harnesses in one go, then send the same sessions on to any others with one click from the finished screen. The harness a session came from is left out of the destinations.
 - Light and dark appearance (View > Appearance).
 
@@ -127,6 +127,21 @@ python3 sessions_bridge.py import --from codex --to antigravity --mode bundle --
 ```bash
 python3 sessions_bridge.py import --from-exports ./exported_chats --to t3 --dry-run
 python3 sessions_bridge.py import --from-exports ./exported_chats --to claude --limit 10
+```
+
+### 6. Delete sessions safely across any harness
+
+Preview deletions with `--dry-run` first. File-based sessions are moved to macOS Trash by default (pass `--permanent` to unlink permanently), and SQLite/index stores are automatically backed up (`*.bak-*`) unless `--no-backup` is passed:
+
+```bash
+# Preview matching sessions before deleting
+python3 sessions_bridge.py delete --from claude --session "old test" --dry-run
+
+# Delete matching sessions (prompts for confirmation, or pass --yes)
+python3 sessions_bridge.py delete --from codex --session-id <id> --yes
+
+# Permanently unlink files instead of moving to macOS Trash
+python3 sessions_bridge.py delete --from cursor --cwd /tmp/scratch --permanent --yes
 ```
 
 ## CLI Reference

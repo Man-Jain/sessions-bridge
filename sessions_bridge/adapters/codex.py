@@ -17,6 +17,7 @@ from ..import_pipeline import (
     is_non_project_cwd,
     is_path_within_workspace,
     prepare_sessions_for_target,
+    remove_path,
     resolve_project_workspace_root,
 )
 from ..model import (
@@ -29,6 +30,8 @@ from ..model import (
     strip_harness_boilerplate,
 )
 from .base import (
+    DeleteOptions,
+    DeleteResult,
     HarnessAdapter,
     HarnessStatus,
     ImportOptions,
@@ -958,5 +961,226 @@ class CodexAdapter(HarnessAdapter):
                 global_state_assignments,
                 backup=options.backup,
             )
+
+        return results
+
+    def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
+        if options.target is not None:
+            t = options.target
+            if t.is_file():
+                resolved_sessions: Optional[Path] = None
+                for parent in t.parents:
+                    if parent.name == "sessions":
+                        resolved_sessions = parent
+                        break
+                if resolved_sessions is not None:
+                    codex_home = resolved_sessions.parent
+                    sessions_dir = resolved_sessions
+                else:
+                    codex_home = t.parent
+                    sessions_dir = t.parent
+            elif t.name == "sessions" and (
+                (t.parent / "session_index.jsonl").exists() or (t.parent / "state_5.sqlite").exists()
+            ):
+                codex_home = t.parent
+                sessions_dir = t
+            elif (t / "sessions").exists():
+                codex_home = t
+                sessions_dir = t / "sessions"
+            else:
+                codex_home = t
+                sessions_dir = t
+        else:
+            codex_home = DEFAULT_CODEX_DIR
+            sessions_dir = DEFAULT_CODEX_SESSIONS_DIR
+
+        files_by_sid: dict[str, list[Path]] = {}
+        for f in discover_codex_files(sessions_dir):
+            files_by_sid.setdefault(_guess_session_id_from_filename(f), []).append(f)
+
+        index_path = codex_home / "session_index.jsonl"
+        state_db = codex_home / "state_5.sqlite"
+        global_state_path = codex_home / ".codex-global-state.json"
+
+        db_existing: set[str] = set()
+        if state_db.exists():
+            try:
+                conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=10.0)
+                try:
+                    for s in sessions:
+                        if conn.execute("SELECT 1 FROM threads WHERE id = ?", (s.session_id,)).fetchone():
+                            db_existing.add(s.session_id)
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        results: list[DeleteResult] = []
+        results_by_sid: dict[str, list[DeleteResult]] = {}
+        deleted_ids: set[str] = set()
+
+        for s in sessions:
+            sid = s.session_id
+            candidates: list[Path] = []
+            seen: set[Path] = set()
+            for sf in s.source_files:
+                p = Path(sf.file_path)
+                if p.exists():
+                    rp = p.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        candidates.append(p)
+            for p in files_by_sid.get(sid, []):
+                rp = p.resolve()
+                if rp not in seen and p.exists():
+                    seen.add(rp)
+                    candidates.append(p)
+
+            in_db = sid in db_existing
+            if not candidates and not in_db:
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=sid,
+                        title=s.title,
+                        status="not_found",
+                        detail=str(sessions_dir),
+                    )
+                )
+                continue
+
+            if options.dry_run:
+                removed_paths = [str(p) for p in candidates]
+                detail_parts = list(removed_paths)
+                if in_db:
+                    detail_parts.append(str(state_db))
+                results.append(
+                    DeleteResult(
+                        harness=self.name,
+                        session_id=sid,
+                        title=s.title,
+                        status="dry_run",
+                        detail=", ".join(detail_parts),
+                        removed_paths=removed_paths,
+                    )
+                )
+                continue
+
+            removed_paths = []
+            modes: set[str] = set()
+            errs: list[str] = []
+            for p in candidates:
+                try:
+                    ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                    if ok:
+                        removed_paths.append(str(p))
+                        modes.add(mode)
+                except Exception as exc:
+                    errs.append(f"{p}: {exc}")
+
+            detail_parts = list(removed_paths)
+            if in_db:
+                detail_parts.append(str(state_db))
+
+            deleted_ids.add(sid)
+            if errs:
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status="error",
+                    detail=", ".join(detail_parts),
+                    removed_paths=removed_paths,
+                    error="; ".join(errs),
+                )
+            else:
+                status = "trashed" if "trashed" in modes else "deleted"
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status=status,
+                    detail=", ".join(detail_parts),
+                    removed_paths=removed_paths,
+                )
+            results.append(res)
+            results_by_sid.setdefault(sid, []).append(res)
+
+        if not deleted_ids or options.dry_run:
+            return results
+
+        def _mark_error(sids: set[str], err_msg: str) -> None:
+            for sid in sids:
+                for res in results_by_sid.get(sid, []):
+                    res.status = "error"
+                    res.error = f"{res.error}; {err_msg}" if res.error else err_msg
+
+        if index_path.exists():
+            try:
+                raw_lines = index_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                kept_lines: list[str] = []
+                changed = False
+                for line in raw_lines:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                        if isinstance(obj, dict) and str(obj.get("id") or "") in deleted_ids:
+                            changed = True
+                            continue
+                    except Exception:
+                        pass
+                    kept_lines.append(line)
+                if changed:
+                    if options.backup:
+                        backup_file(index_path)
+                    atomic_write_text(index_path, ("\n".join(kept_lines) + "\n") if kept_lines else "")
+            except Exception as exc:
+                _mark_error(deleted_ids, f"Failed to update {index_path.name}: {exc}")
+
+        db_sids = deleted_ids & db_existing
+        if state_db.exists() and db_sids:
+            try:
+                if options.backup:
+                    from .t3 import backup_sqlite_db
+                    backup_sqlite_db(state_db)
+                conn = sqlite3.connect(str(state_db), timeout=30.0)
+                conn.execute("PRAGMA busy_timeout = 10000")
+                try:
+                    with conn:
+                        for sid in db_sids:
+                            conn.execute("DELETE FROM threads WHERE id = ?", (sid,))
+                finally:
+                    conn.close()
+            except Exception as exc:
+                _mark_error(db_sids, f"Failed to clean {state_db.name}: {exc}")
+
+        if global_state_path.exists():
+            try:
+                state = json.loads(global_state_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(state, dict):
+                    changed = False
+                    ta = state.get("thread-project-assignments")
+                    if isinstance(ta, dict):
+                        for sid in list(deleted_ids):
+                            if sid in ta:
+                                del ta[sid]
+                                changed = True
+                    pl = state.get("projectless-thread-ids")
+                    if isinstance(pl, list):
+                        new_pl = [t for t in pl if t not in deleted_ids]
+                        if len(new_pl) != len(pl):
+                            state["projectless-thread-ids"] = new_pl
+                            changed = True
+                    if changed:
+                        if options.backup:
+                            backup_file(global_state_path)
+                        atomic_write_text(
+                            global_state_path,
+                            json.dumps(state, indent=2, ensure_ascii=False) + "\n",
+                        )
+            except Exception as exc:
+                _mark_error(deleted_ids, f"Failed to update {global_state_path.name}: {exc}")
 
         return results
