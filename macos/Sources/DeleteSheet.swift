@@ -182,12 +182,14 @@ struct DeleteSheet: View {
             if let preview = state.response, state.isPreviewResult {
                 let matched = preview.summary["dry_run"] ?? 0
                 let missing = preview.summary["not_found"] ?? 0
+                let previewTarget = preview.results.first?.removed_paths.first
+                    ?? preview.results.first.flatMap { $0.detail.isEmpty ? nil : $0.detail }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Preview: \(matched) session\(matched == 1 ? "" : "s") ready to delete\(missing > 0 ? ", \(missing) not found" : "").")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(SBTheme.ink)
-                    if let firstPath = preview.results.first?.removed_paths.first {
-                        Text(firstPath)
+                    if let target = previewTarget {
+                        Text(target)
                             .font(SBFont.small)
                             .foregroundStyle(SBTheme.inkTertiary)
                             .lineLimit(2)
@@ -205,25 +207,53 @@ struct DeleteSheet: View {
     private func finished(_ result: DeleteResponse) -> some View {
         let trashed = result.summary["trashed"] ?? 0
         let deleted = result.summary["deleted"] ?? 0
-        let totalRemoved = trashed + deleted
+        let notFound = result.summary["not_found"] ?? 0
         let errors = result.summary["error"] ?? 0
-        return HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: errors > 0 ? "exclamationmark.triangle" : "checkmark")
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(errors > 0 ? SBTheme.warning : SBTheme.success)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Removed \(totalRemoved) \(totalRemoved == 1 ? "session" : "sessions")")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(SBTheme.ink)
-                if trashed > 0 {
-                    Text("\(trashed) moved to macOS Trash\(deleted > 0 ? ", \(deleted) removed from SQLite databases" : "").")
-                        .font(SBFont.small)
-                        .foregroundStyle(SBTheme.inkSecondary)
-                } else {
-                    Text("\(deleted) deleted.")
+        let totalRemoved = trashed + deleted
+        let failedItems = result.results.filter { $0.status == "error" }
+
+        var parts: [String] = []
+        if trashed > 0 { parts.append("\(trashed) moved to macOS Trash") }
+        if deleted > 0 { parts.append("\(deleted) removed from databases/disk") }
+        if notFound > 0 { parts.append("\(notFound) not found") }
+        if errors > 0 { parts.append("\(errors) failed") }
+        let detailLine = parts.isEmpty ? "No sessions were modified." : parts.joined(separator: ", ") + "."
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: (errors > 0 || notFound > 0) ? "exclamationmark.triangle" : "checkmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(errors > 0 ? SBTheme.failure : (notFound > 0 ? SBTheme.warning : SBTheme.success))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(errors > 0 && totalRemoved == 0
+                        ? "Failed to delete \(errors) \(errors == 1 ? "session" : "sessions")"
+                        : "Removed \(totalRemoved) \(totalRemoved == 1 ? "session" : "sessions")")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(SBTheme.ink)
+                    Text(detailLine)
                         .font(SBFont.small)
                         .foregroundStyle(SBTheme.inkSecondary)
                 }
+            }
+            if !failedItems.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(failedItems) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(item.title.isEmpty ? item.session_id : item.title) (\(HarnessInfo.displayName(for: item.harness)))")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(SBTheme.ink)
+                                    .lineLimit(1)
+                                Text(item.error ?? "Unknown error")
+                                    .font(SBFont.small)
+                                    .foregroundStyle(SBTheme.failure)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxHeight: 120)
             }
         }
         .padding(12)

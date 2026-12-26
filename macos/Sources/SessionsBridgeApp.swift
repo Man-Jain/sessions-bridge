@@ -62,7 +62,7 @@ struct BridgeCommands: Commands {
     @ObservedObject var vm: BridgeViewModel
     @AppStorage(AppearanceChoice.key) private var appearance = AppearanceChoice.system.rawValue
 
-    private var sheetOpen: Bool { vm.showExportSheet || vm.showMigrateSheet || vm.showUpdateSheet }
+    private var sheetOpen: Bool { vm.showExportSheet || vm.showMigrateSheet || vm.showDeleteSheet || vm.showUpdateSheet }
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {

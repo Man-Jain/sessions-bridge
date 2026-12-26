@@ -997,10 +997,11 @@ class T3Adapter(HarnessAdapter):
         if db_path.resolve() == DEFAULT_T3_DB.resolve() and is_app_process_running(("T3 Code", "t3-code")):
             running_note = " (note: T3 Code appears to be running)"
 
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
-        conn.execute("PRAGMA busy_timeout = 10000")
         results: list[DeleteResult] = []
+        conn: Optional[sqlite3.Connection] = None
         try:
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+            conn.execute("PRAGMA busy_timeout = 10000")
             has_threads = _has_table(conn, "orchestration_v2_projection_threads")
             has_events = _has_table(conn, "orchestration_events")
 
@@ -1035,7 +1036,6 @@ class T3Adapter(HarnessAdapter):
                                 title=s.title,
                                 status="dry_run",
                                 detail=f"{db_path} (thread_id={s.session_id}){running_note}",
-                                removed_paths=[str(db_path)],
                             )
                         )
                     else:
@@ -1074,10 +1074,23 @@ class T3Adapter(HarnessAdapter):
                             title=s.title,
                             status="deleted",
                             detail=f"{db_path}{running_note}",
-                            removed_paths=[str(db_path)],
                         )
                     )
+        except Exception as exc:
+            err_msg = f"Failed to clean {db_path.name}: {exc}"
+            results = [
+                DeleteResult(
+                    harness=self.name,
+                    session_id=s.session_id,
+                    title=s.title,
+                    status="error",
+                    detail=str(db_path),
+                    error=err_msg,
+                )
+                for s in sessions
+            ]
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
         return results

@@ -1611,6 +1611,7 @@ class OpenCodeAdapter(HarnessAdapter):
                 pass
 
         results: list[DeleteResult] = []
+        results_by_sid: dict[str, list[DeleteResult]] = {}
         db_ids_to_delete: set[str] = set()
 
         for s in sessions:
@@ -1653,67 +1654,94 @@ class OpenCodeAdapter(HarnessAdapter):
                 continue
 
             if options.dry_run:
-                paths = [str(p) for p in file_targets]
+                removed_paths = [str(p) for p in file_targets]
+                detail_parts = list(removed_paths)
                 if in_db and db_path:
-                    paths.insert(0, str(db_path))
+                    detail_parts.insert(0, str(db_path))
                 results.append(
                     DeleteResult(
                         harness=self.name,
                         session_id=sid,
                         title=s.title,
                         status="dry_run",
-                        detail=", ".join(paths),
-                        removed_paths=paths,
+                        detail=", ".join(detail_parts),
+                        removed_paths=removed_paths,
                     )
                 )
                 continue
 
-            removed_paths: list[str] = []
+            removed_paths = []
+            detail_parts = []
             modes: set[str] = set()
+            errs: list[str] = []
             if in_db and db_path:
                 db_ids_to_delete.add(sid)
-                removed_paths.append(str(db_path))
+                detail_parts.append(str(db_path))
             for p in file_targets:
-                ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
-                if ok:
-                    removed_paths.append(str(p))
-                    modes.add(mode)
+                try:
+                    ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                    if ok:
+                        removed_paths.append(str(p))
+                        detail_parts.append(str(p))
+                        modes.add(mode)
+                except Exception as exc:
+                    errs.append(f"{p}: {exc}")
 
-            status = "trashed" if (modes == {"trashed"} and not in_db) else ("trashed" if "trashed" in modes else "deleted")
-            results.append(
-                DeleteResult(
+            if errs:
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status="error",
+                    detail=", ".join(detail_parts),
+                    removed_paths=removed_paths,
+                    error="; ".join(errs),
+                )
+            else:
+                status = "trashed" if "trashed" in modes else "deleted"
+                res = DeleteResult(
                     harness=self.name,
                     session_id=sid,
                     title=s.title,
                     status=status,
-                    detail=", ".join(removed_paths),
+                    detail=", ".join(detail_parts),
                     removed_paths=removed_paths,
                 )
-            )
+            results.append(res)
+            results_by_sid.setdefault(sid, []).append(res)
 
         if db_ids_to_delete and db_path and db_path.exists():
-            if options.backup:
-                from .t3 import backup_sqlite_db
-                backup_sqlite_db(db_path)
-            conn = sqlite3.connect(str(db_path), timeout=30.0)
-            conn.execute("PRAGMA busy_timeout = 10000")
             try:
-                tables = _table_names(conn)
-                with conn:
-                    for sid in db_ids_to_delete:
-                        if "session_part" in tables:
-                            conn.execute("DELETE FROM session_part WHERE session_id = ?", (sid,))
-                        if "session_message" in tables:
-                            conn.execute("DELETE FROM session_message WHERE session_id = ?", (sid,))
-                        if "session_v2" in tables:
-                            conn.execute("DELETE FROM session_v2 WHERE id = ?", (sid,))
-                        if "part" in tables:
-                            conn.execute("DELETE FROM part WHERE session_id = ?", (sid,))
-                        if "message" in tables:
-                            conn.execute("DELETE FROM message WHERE session_id = ?", (sid,))
-                        if "session" in tables:
-                            conn.execute("DELETE FROM session WHERE id = ?", (sid,))
-            finally:
-                conn.close()
+                if options.backup:
+                    from .t3 import backup_sqlite_db
+                    backup_sqlite_db(db_path)
+                conn = sqlite3.connect(str(db_path), timeout=30.0)
+                conn.execute("PRAGMA busy_timeout = 10000")
+                try:
+                    tables = _table_names(conn)
+                    with conn:
+                        for sid in db_ids_to_delete:
+                            if "session_part" in tables:
+                                conn.execute("DELETE FROM session_part WHERE session_id = ?", (sid,))
+                            if "session_message" in tables:
+                                conn.execute("DELETE FROM session_message WHERE session_id = ?", (sid,))
+                            if "session_v2" in tables:
+                                conn.execute("DELETE FROM session_v2 WHERE id = ?", (sid,))
+                            if "event_sequence" in tables:
+                                conn.execute("DELETE FROM event_sequence WHERE aggregate_id = ?", (sid,))
+                            if "part" in tables:
+                                conn.execute("DELETE FROM part WHERE session_id = ?", (sid,))
+                            if "message" in tables:
+                                conn.execute("DELETE FROM message WHERE session_id = ?", (sid,))
+                            if "session" in tables:
+                                conn.execute("DELETE FROM session WHERE id = ?", (sid,))
+                finally:
+                    conn.close()
+            except Exception as exc:
+                err_msg = f"Failed to clean {db_path.name}: {exc}"
+                for sid in db_ids_to_delete:
+                    for res in results_by_sid.get(sid, []):
+                        res.status = "error"
+                        res.error = f"{res.error}; {err_msg}" if res.error else err_msg
 
         return results

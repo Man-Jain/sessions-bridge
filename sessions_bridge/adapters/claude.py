@@ -500,11 +500,13 @@ class ClaudeAdapter(HarnessAdapter):
 
     def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
         if options.target is not None:
-            projects_dir = (
-                options.target / "projects"
-                if (options.target / "projects").exists()
-                else options.target
-            )
+            t = options.target
+            if t.is_file():
+                projects_dir = t.parent
+            elif (t / "projects").exists():
+                projects_dir = t / "projects"
+            else:
+                projects_dir = t
         else:
             projects_dir = DEFAULT_CLAUDE_PROJECTS_DIR
 
@@ -514,24 +516,44 @@ class ClaudeAdapter(HarnessAdapter):
                 files_by_sid.setdefault(p.stem, []).append(p)
 
         results: list[DeleteResult] = []
+        results_by_sid: dict[str, list[DeleteResult]] = {}
         index_cleanup: dict[Path, set[str]] = {}
 
         for s in sessions:
             sid = s.session_id
             candidates: list[Path] = []
             seen: set[Path] = set()
+
+            def _add(p: Path) -> None:
+                if not p.exists():
+                    return
+                rp = p.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    candidates.append(p)
+
             for sf in s.source_files:
                 p = Path(sf.file_path)
                 if p.exists() and p.suffix == ".jsonl":
-                    rp = p.resolve()
-                    if rp not in seen:
-                        seen.add(rp)
-                        candidates.append(p)
+                    _add(p)
+                    sib = p.parent / sid
+                    if sib.is_dir():
+                        _add(sib)
             for p in files_by_sid.get(sid, []):
-                rp = p.resolve()
-                if rp not in seen and p.exists():
-                    seen.add(rp)
-                    candidates.append(p)
+                if p.exists():
+                    _add(p)
+                    sib = p.parent / sid
+                    if sib.is_dir():
+                        _add(sib)
+
+            # Also pick up orphaned sibling <session_id>/ directories even if .jsonl is already gone
+            if projects_dir.exists():
+                direct_sib = projects_dir / sid
+                if direct_sib.is_dir():
+                    _add(direct_sib)
+                for sib in projects_dir.glob(f"*/{sid}"):
+                    if sib.is_dir():
+                        _add(sib)
 
             if not candidates:
                 results.append(
@@ -560,16 +582,30 @@ class ClaudeAdapter(HarnessAdapter):
 
             removed_paths: list[str] = []
             modes: set[str] = set()
+            errs: list[str] = []
             for p in candidates:
                 index_cleanup.setdefault(p.parent, set()).add(sid)
-                ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
-                if ok:
-                    removed_paths.append(str(p))
-                    modes.add(mode)
+                try:
+                    ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                    if ok:
+                        removed_paths.append(str(p))
+                        modes.add(mode)
+                except Exception as exc:
+                    errs.append(f"{p}: {exc}")
 
-            status = "trashed" if modes == {"trashed"} else ("deleted" if removed_paths else "not_found")
-            results.append(
-                DeleteResult(
+            if errs:
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status="error",
+                    detail=", ".join(removed_paths),
+                    removed_paths=removed_paths,
+                    error="; ".join(errs),
+                )
+            else:
+                status = "trashed" if modes == {"trashed"} else ("deleted" if removed_paths else "not_found")
+                res = DeleteResult(
                     harness=self.name,
                     session_id=sid,
                     title=s.title,
@@ -577,7 +613,8 @@ class ClaudeAdapter(HarnessAdapter):
                     detail=", ".join(removed_paths),
                     removed_paths=removed_paths,
                 )
-            )
+            results.append(res)
+            results_by_sid.setdefault(sid, []).append(res)
 
         for proj_dir, removed_sids in index_cleanup.items():
             idx_path = proj_dir / "sessions-index.json"
@@ -594,7 +631,11 @@ class ClaudeAdapter(HarnessAdapter):
                         if options.backup:
                             backup_file(idx_path)
                         atomic_write_text(idx_path, json.dumps(loaded, indent=2, ensure_ascii=False) + "\n")
-            except Exception:
-                pass
+            except Exception as exc:
+                err_msg = f"Failed to update {idx_path.name}: {exc}"
+                for sid in removed_sids:
+                    for res in results_by_sid.get(sid, []):
+                        res.status = "error"
+                        res.error = f"{res.error}; {err_msg}" if res.error else err_msg
 
         return results

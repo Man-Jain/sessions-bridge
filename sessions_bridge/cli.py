@@ -256,9 +256,23 @@ def _run_delete(args: argparse.Namespace, default_from: str) -> int:
             print("Aborted.")
             return 1
 
-    target_raw = args.target or args.db or args.source
+    target_path: Optional[Path] = None
+    if args.target or args.db:
+        target_path = Path(args.target or args.db).expanduser()
+    elif args.source:
+        src_p = Path(args.source).expanduser()
+        if src_p.is_dir() or src_p.suffix in (".db", ".sqlite", ".sqlite3"):
+            target_path = src_p
+        elif src_p.is_file():
+            resolved: Optional[Path] = None
+            for parent in src_p.parents:
+                if parent.name in ("brain", "sessions") and parent.parent.exists():
+                    resolved = parent.parent
+                    break
+            target_path = resolved or src_p.parent
+
     del_opts = DeleteOptions(
-        target=Path(target_raw).expanduser() if target_raw else None,
+        target=target_path,
         dry_run=args.dry_run,
         backup=not args.no_backup,
         permanent=args.permanent,
@@ -288,6 +302,7 @@ def _run_delete(args: argparse.Namespace, default_from: str) -> int:
     counts: dict[str, int] = {}
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
+    exit_code = 1 if counts.get("error", 0) > 0 else 0
 
     if getattr(args, "json", False):
         print(
@@ -311,13 +326,13 @@ def _run_delete(args: argparse.Namespace, default_from: str) -> int:
                 ensure_ascii=False,
             )
         )
-        return 0
+        return exit_code
 
     for r in results:
         detail = r.error or r.detail or r.session_id
         print(f"[{r.status}:{r.harness}] {r.session_id} -> {detail} | {r.title}")
     print(f"Summary: {counts}")
-    return 0
+    return exit_code
 
 
 def build_parser(*, default_from: str = "all") -> argparse.ArgumentParser:

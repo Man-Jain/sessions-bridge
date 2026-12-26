@@ -967,7 +967,19 @@ class CodexAdapter(HarnessAdapter):
     def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
         if options.target is not None:
             t = options.target
-            if t.name == "sessions" and (
+            if t.is_file():
+                resolved_sessions: Optional[Path] = None
+                for parent in t.parents:
+                    if parent.name == "sessions":
+                        resolved_sessions = parent
+                        break
+                if resolved_sessions is not None:
+                    codex_home = resolved_sessions.parent
+                    sessions_dir = resolved_sessions
+                else:
+                    codex_home = t.parent
+                    sessions_dir = t.parent
+            elif t.name == "sessions" and (
                 (t.parent / "session_index.jsonl").exists() or (t.parent / "state_5.sqlite").exists()
             ):
                 codex_home = t.parent
@@ -1004,6 +1016,7 @@ class CodexAdapter(HarnessAdapter):
                 pass
 
         results: list[DeleteResult] = []
+        results_by_sid: dict[str, list[DeleteResult]] = {}
         deleted_ids: set[str] = set()
 
         for s in sessions:
@@ -1037,46 +1050,70 @@ class CodexAdapter(HarnessAdapter):
                 continue
 
             if options.dry_run:
-                paths = [str(p) for p in candidates]
+                removed_paths = [str(p) for p in candidates]
+                detail_parts = list(removed_paths)
                 if in_db:
-                    paths.append(str(state_db))
+                    detail_parts.append(str(state_db))
                 results.append(
                     DeleteResult(
                         harness=self.name,
                         session_id=sid,
                         title=s.title,
                         status="dry_run",
-                        detail=", ".join(paths),
-                        removed_paths=paths,
+                        detail=", ".join(detail_parts),
+                        removed_paths=removed_paths,
                     )
                 )
                 continue
 
-            removed_paths: list[str] = []
+            removed_paths = []
             modes: set[str] = set()
+            errs: list[str] = []
             for p in candidates:
-                ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
-                if ok:
-                    removed_paths.append(str(p))
-                    modes.add(mode)
+                try:
+                    ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                    if ok:
+                        removed_paths.append(str(p))
+                        modes.add(mode)
+                except Exception as exc:
+                    errs.append(f"{p}: {exc}")
+
+            detail_parts = list(removed_paths)
             if in_db:
-                removed_paths.append(str(state_db))
+                detail_parts.append(str(state_db))
 
             deleted_ids.add(sid)
-            status = "trashed" if (modes == {"trashed"} and not in_db) else ("trashed" if "trashed" in modes else "deleted")
-            results.append(
-                DeleteResult(
+            if errs:
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=sid,
+                    title=s.title,
+                    status="error",
+                    detail=", ".join(detail_parts),
+                    removed_paths=removed_paths,
+                    error="; ".join(errs),
+                )
+            else:
+                status = "trashed" if "trashed" in modes else "deleted"
+                res = DeleteResult(
                     harness=self.name,
                     session_id=sid,
                     title=s.title,
                     status=status,
-                    detail=", ".join(removed_paths),
+                    detail=", ".join(detail_parts),
                     removed_paths=removed_paths,
                 )
-            )
+            results.append(res)
+            results_by_sid.setdefault(sid, []).append(res)
 
         if not deleted_ids or options.dry_run:
             return results
+
+        def _mark_error(sids: set[str], err_msg: str) -> None:
+            for sid in sids:
+                for res in results_by_sid.get(sid, []):
+                    res.status = "error"
+                    res.error = f"{res.error}; {err_msg}" if res.error else err_msg
 
         if index_path.exists():
             try:
@@ -1099,21 +1136,25 @@ class CodexAdapter(HarnessAdapter):
                     if options.backup:
                         backup_file(index_path)
                     atomic_write_text(index_path, ("\n".join(kept_lines) + "\n") if kept_lines else "")
-            except Exception:
-                pass
+            except Exception as exc:
+                _mark_error(deleted_ids, f"Failed to update {index_path.name}: {exc}")
 
-        if state_db.exists() and (deleted_ids & db_existing):
-            if options.backup:
-                from .t3 import backup_sqlite_db
-                backup_sqlite_db(state_db)
-            conn = sqlite3.connect(str(state_db), timeout=30.0)
-            conn.execute("PRAGMA busy_timeout = 10000")
+        db_sids = deleted_ids & db_existing
+        if state_db.exists() and db_sids:
             try:
-                with conn:
-                    for sid in deleted_ids & db_existing:
-                        conn.execute("DELETE FROM threads WHERE id = ?", (sid,))
-            finally:
-                conn.close()
+                if options.backup:
+                    from .t3 import backup_sqlite_db
+                    backup_sqlite_db(state_db)
+                conn = sqlite3.connect(str(state_db), timeout=30.0)
+                conn.execute("PRAGMA busy_timeout = 10000")
+                try:
+                    with conn:
+                        for sid in db_sids:
+                            conn.execute("DELETE FROM threads WHERE id = ?", (sid,))
+                finally:
+                    conn.close()
+            except Exception as exc:
+                _mark_error(db_sids, f"Failed to clean {state_db.name}: {exc}")
 
         if global_state_path.exists():
             try:
@@ -1139,7 +1180,7 @@ class CodexAdapter(HarnessAdapter):
                             global_state_path,
                             json.dumps(state, indent=2, ensure_ascii=False) + "\n",
                         )
-            except Exception:
-                pass
+            except Exception as exc:
+                _mark_error(deleted_ids, f"Failed to update {global_state_path.name}: {exc}")
 
         return results

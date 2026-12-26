@@ -148,7 +148,9 @@ final class BridgeViewModel: ObservableObject {
     /// Call after deleting sessions, so lists, selection, and counts refresh cleanly.
     func reloadAfterDelete(deletedIDs: Set<String>) async {
         listCache.removeAll()
-        detailCache.removeAll { deletedIDs.contains($0.key) }
+        detailCache.removeAll { entry in
+            deletedIDs.contains { id in entry.key.hasPrefix("\(id)|") }
+        }
         checkedSessionIDs.subtract(deletedIDs)
         if let active = activeSession, deletedIDs.contains(active.id) {
             activeSession = nil

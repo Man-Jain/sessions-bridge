@@ -1514,7 +1514,16 @@ class AntigravityAdapter(HarnessAdapter):
 
     def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
         if options.target is not None:
-            roots = [options.target]
+            t = options.target
+            if t.is_file():
+                resolved_root: Optional[Path] = None
+                for parent in t.parents:
+                    if parent.name == "brain" and parent.parent.exists():
+                        resolved_root = parent.parent
+                        break
+                roots = [resolved_root or t.parent]
+            else:
+                roots = [t]
         else:
             roots = list(discover_antigravity_roots())
             seen_roots = {r.resolve() for r in roots if r.exists()}
@@ -1530,6 +1539,7 @@ class AntigravityAdapter(HarnessAdapter):
                             break
 
         results: list[DeleteResult] = []
+        results_by_sid: dict[str, list[DeleteResult]] = {}
         db_cleanup: dict[Path, set[str]] = {}
         pb_cleanup: dict[Path, set[str]] = {}
 
@@ -1564,11 +1574,21 @@ class AntigravityAdapter(HarnessAdapter):
                     try:
                         conn = sqlite3.connect(f"file:{summary_db}?mode=ro", uri=True, timeout=10.0)
                         try:
-                            row = conn.execute(
+                            tables = {
+                                r[0]
+                                for r in conn.execute(
+                                    "SELECT name FROM sqlite_master WHERE type='table'"
+                                )
+                            }
+                            if "conversation_summaries" in tables and conn.execute(
                                 "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?",
                                 (cid,),
-                            ).fetchone()
-                            if row:
+                            ).fetchone():
+                                root_matched = True
+                            elif "conversations_fts" in tables and conn.execute(
+                                "SELECT 1 FROM conversations_fts WHERE conversation_id = ?",
+                                (cid,),
+                            ).fetchone():
                                 root_matched = True
                         finally:
                             conn.close()
@@ -1591,30 +1611,35 @@ class AntigravityAdapter(HarnessAdapter):
                 continue
 
             if options.dry_run:
-                paths = [str(p) for p in targets]
+                removed_paths = [str(p) for p in targets]
+                detail_parts = list(removed_paths)
                 for r in matched_roots:
                     sdb = r / "conversation_summaries.db"
                     if sdb.exists():
-                        paths.append(str(sdb))
+                        detail_parts.append(str(sdb))
                 results.append(
                     DeleteResult(
                         harness=self.name,
                         session_id=cid,
                         title=s.title,
                         status="dry_run",
-                        detail=", ".join(paths),
-                        removed_paths=paths,
+                        detail=", ".join(detail_parts),
+                        removed_paths=removed_paths,
                     )
                 )
                 continue
 
-            removed_paths: list[str] = []
+            removed_paths = []
             modes: set[str] = set()
+            errs: list[str] = []
             for p in targets:
-                ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
-                if ok:
-                    removed_paths.append(str(p))
-                    modes.add(mode)
+                try:
+                    ok, mode = remove_path(p, permanent=options.permanent, trash_dir=options.trash_dir)
+                    if ok:
+                        removed_paths.append(str(p))
+                        modes.add(mode)
+                except Exception as exc:
+                    errs.append(f"{p}: {exc}")
 
             for r in matched_roots:
                 sdb = r / "conversation_summaries.db"
@@ -1624,9 +1649,19 @@ class AntigravityAdapter(HarnessAdapter):
                 if pb.exists():
                     pb_cleanup.setdefault(r, set()).add(cid)
 
-            status = "trashed" if "trashed" in modes else "deleted"
-            results.append(
-                DeleteResult(
+            if errs:
+                res = DeleteResult(
+                    harness=self.name,
+                    session_id=cid,
+                    title=s.title,
+                    status="error",
+                    detail=", ".join(removed_paths) or ", ".join(str(r) for r in matched_roots),
+                    removed_paths=removed_paths,
+                    error="; ".join(errs),
+                )
+            else:
+                status = "trashed" if "trashed" in modes else "deleted"
+                res = DeleteResult(
                     harness=self.name,
                     session_id=cid,
                     title=s.title,
@@ -1634,7 +1669,8 @@ class AntigravityAdapter(HarnessAdapter):
                     detail=", ".join(removed_paths) or ", ".join(str(r) for r in matched_roots),
                     removed_paths=removed_paths,
                 )
-            )
+            results.append(res)
+            results_by_sid.setdefault(cid, []).append(res)
 
         for sdb, cids in db_cleanup.items():
             try:
@@ -1642,22 +1678,59 @@ class AntigravityAdapter(HarnessAdapter):
                     from .t3 import backup_sqlite_db
                     backup_sqlite_db(sdb)
                 conn = sqlite3.connect(str(sdb), timeout=15.0)
+                conn.execute("PRAGMA busy_timeout = 10000")
                 try:
+                    tables = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+                    parent_cols: set[str] = set()
+                    if "conversation_parents" in tables:
+                        parent_cols = {
+                            r[1] for r in conn.execute("PRAGMA table_info(conversation_parents)")
+                        }
                     with conn:
                         for cid in cids:
-                            conn.execute(
-                                "DELETE FROM conversation_summaries WHERE conversation_id = ?",
-                                (cid,),
-                            )
+                            if "conversation_summaries" in tables:
+                                conn.execute(
+                                    "DELETE FROM conversation_summaries WHERE conversation_id = ?",
+                                    (cid,),
+                                )
+                            if "conversations_fts" in tables:
+                                conn.execute(
+                                    "DELETE FROM conversations_fts WHERE conversation_id = ?",
+                                    (cid,),
+                                )
+                            if "conversation_parents" in tables:
+                                if {"conversation_id", "parent_id"}.issubset(parent_cols):
+                                    conn.execute(
+                                        "DELETE FROM conversation_parents WHERE conversation_id = ? OR parent_id = ?",
+                                        (cid, cid),
+                                    )
+                                elif "conversation_id" in parent_cols:
+                                    conn.execute(
+                                        "DELETE FROM conversation_parents WHERE conversation_id = ?",
+                                        (cid,),
+                                    )
                 finally:
                     conn.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                err_msg = f"Failed to clean {sdb.name}: {exc}"
+                for cid in cids:
+                    for res in results_by_sid.get(cid, []):
+                        res.status = "error"
+                        res.error = f"{res.error}; {err_msg}" if res.error else err_msg
 
         for ag_root, cids in pb_cleanup.items():
             try:
                 _tombstone_agyhub_summaries_pb(ag_root, cids, do_backup=options.backup)
-            except Exception:
-                pass
+            except Exception as exc:
+                err_msg = f"Failed to update agyhub_summaries_proto.pb: {exc}"
+                for cid in cids:
+                    for res in results_by_sid.get(cid, []):
+                        res.status = "error"
+                        res.error = f"{res.error}; {err_msg}" if res.error else err_msg
 
         return results
