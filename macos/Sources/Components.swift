@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - Buttons
 
 struct SBButtonStyle: ButtonStyle {
-    enum Kind { case primary, secondary, quiet }
+    enum Kind { case primary, secondary, quiet, destructive }
     var kind: Kind = .secondary
     var large = false
 
@@ -23,15 +23,15 @@ private struct SBButtonBody: View {
 
     var body: some View {
         configuration.label
-            .font(.system(size: large ? 13 : 12, weight: kind == .primary ? .semibold : .medium))
+            .font(.system(size: large ? 13 : 12, weight: (kind == .primary || kind == .destructive) ? .semibold : .medium))
             .lineLimit(1)
             .fixedSize()
-            .foregroundStyle(kind == .primary ? Color.white : (kind == .quiet ? SBTheme.inkSecondary : SBTheme.ink))
+            .foregroundStyle((kind == .primary || kind == .destructive) ? Color.white : (kind == .quiet ? SBTheme.inkSecondary : SBTheme.ink))
             .padding(.horizontal, large ? 16 : 11)
             .frame(height: large ? 32 : 28)
             .background {
                 RoundedRectangle(cornerRadius: 7, style: .continuous).fill(fill)
-                if kind == .primary && hovering {
+                if (kind == .primary || kind == .destructive) && hovering {
                     RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(0.10))
                 }
             }
@@ -46,6 +46,7 @@ private struct SBButtonBody: View {
     private var fill: Color {
         switch kind {
         case .primary: return SBTheme.accent
+        case .destructive: return SBTheme.failure
         case .secondary: return hovering ? SBTheme.washStrong : SBTheme.wash
         case .quiet: return hovering ? SBTheme.wash : .clear
         }

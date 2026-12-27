@@ -37,6 +37,7 @@ final class BridgeViewModel: ObservableObject {
 
     @Published var showExportSheet: Bool = false
     @Published var showMigrateSheet: Bool = false
+    @Published var showDeleteSheet: Bool = false
     @Published var showUpdateSheet: Bool = false
     @Published var feedWidth: CGFloat = 340
     @Published private(set) var searchFocusRequests = 0
@@ -142,6 +143,22 @@ final class BridgeViewModel: ObservableObject {
     func reloadAfterImport() async {
         listCache.removeAll()
         await loadHarnesses()
+    }
+
+    /// Call after deleting sessions, so lists, selection, and counts refresh cleanly.
+    func reloadAfterDelete(deletedIDs: Set<String>) async {
+        listCache.removeAll()
+        detailCache.removeAll { entry in
+            deletedIDs.contains { id in entry.key.hasPrefix("\(id)|") }
+        }
+        checkedSessionIDs.subtract(deletedIDs)
+        if let active = activeSession, deletedIDs.contains(active.id) {
+            activeSession = nil
+            sessionDetail = nil
+        }
+        async let harnessLoad: Void = loadHarnesses()
+        async let sessionLoad: Void = loadSessions()
+        _ = await (harnessLoad, sessionLoad)
     }
 
     func select(_ next: SidebarSelection) {

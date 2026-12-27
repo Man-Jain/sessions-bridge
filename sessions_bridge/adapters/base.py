@@ -66,6 +66,26 @@ class ImportResult:
 
 
 @dataclasses.dataclass
+class DeleteOptions:
+    target: Optional[Path] = None
+    dry_run: bool = False
+    backup: bool = True
+    permanent: bool = False
+    trash_dir: Optional[Path] = None
+
+
+@dataclasses.dataclass
+class DeleteResult:
+    harness: str
+    session_id: str
+    title: str
+    status: str  # "trashed" | "deleted" | "dry_run" | "not_found" | "error"
+    detail: str = ""
+    removed_paths: list[str] = dataclasses.field(default_factory=list)
+    error: Optional[str] = None
+
+
+@dataclasses.dataclass
 class HarnessStatus:
     name: str
     display_name: str
@@ -84,6 +104,7 @@ class HarnessAdapter:
     display_name: str = ""
     can_read: bool = True
     can_write: bool = True
+    can_delete: bool = True
 
     def detect(self) -> HarnessStatus:
         raise NotImplementedError
@@ -92,6 +113,9 @@ class HarnessAdapter:
         raise NotImplementedError
 
     def import_sessions(self, sessions: list[Session], options: ImportOptions) -> list[ImportResult]:
+        raise NotImplementedError
+
+    def delete_sessions(self, sessions: list[Session], options: DeleteOptions) -> list[DeleteResult]:
         raise NotImplementedError
 
 

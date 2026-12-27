@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from .adapters import detect_all_harnesses, get_adapter, list_adapters
-from .adapters.base import ImportOptions, LoadOptions, filter_sessions
+from .adapters.base import DeleteOptions, DeleteResult, ImportOptions, LoadOptions, filter_sessions
 from .exporters import export_sessions, parse_exported_chat, render_json, render_markdown
 from .model import Session
 
@@ -207,6 +207,134 @@ def _run_import(args: argparse.Namespace, target_harness: str, default_from: str
     return 0
 
 
+def _run_delete(args: argparse.Namespace, default_from: str) -> int:
+    has_selector = any(
+        [
+            getattr(args, "session", None),
+            getattr(args, "session_ids", None),
+            getattr(args, "cwd", None),
+            getattr(args, "since", None),
+            getattr(args, "limit", None) is not None,
+            getattr(args, "source", None),
+            getattr(args, "all_sessions", False),
+        ]
+    )
+    if not args.dry_run and not has_selector:
+        print(
+            "Refusing to delete without a filter (--session, --session-id, --cwd, --since, --limit, or --all). "
+            "Use --dry-run to preview.",
+            file=sys.stderr,
+        )
+        return 2
+
+    sessions = _load_sessions_from_args(args, default_from=default_from)
+    if not sessions:
+        if getattr(args, "json", False):
+            print(json.dumps({"summary": {}, "results": []}, indent=2, ensure_ascii=False))
+        else:
+            print("No matching sessions found.")
+        return 0
+
+    if not args.dry_run and not args.yes:
+        if getattr(args, "json", False) or not sys.stdin.isatty():
+            print(
+                "Refusing to delete without --yes in non-interactive mode (use --dry-run to preview).",
+                file=sys.stderr,
+            )
+            return 2
+        print(f"About to delete {len(sessions)} session(s):")
+        for s in sessions[:10]:
+            print(f"  [{s.source_harness:<11}] {s.session_id}  {s.title}")
+        if len(sessions) > 10:
+            print(f"  ... and {len(sessions) - 10} more")
+        action_label = "permanently delete" if args.permanent else "delete (move files to Trash / remove DB rows)"
+        try:
+            ans = input(f"Proceed to {action_label} {len(sessions)} session(s)? [y/N]: ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            print("Aborted.")
+            return 1
+
+    target_path: Optional[Path] = None
+    if args.target or args.db:
+        target_path = Path(args.target or args.db).expanduser()
+    elif args.source:
+        src_p = Path(args.source).expanduser()
+        if src_p.is_dir() or src_p.suffix in (".db", ".sqlite", ".sqlite3"):
+            target_path = src_p
+        elif src_p.is_file():
+            resolved: Optional[Path] = None
+            for parent in src_p.parents:
+                if parent.name in ("brain", "sessions") and parent.parent.exists():
+                    resolved = parent.parent
+                    break
+            target_path = resolved or src_p.parent
+
+    del_opts = DeleteOptions(
+        target=target_path,
+        dry_run=args.dry_run,
+        backup=not args.no_backup,
+        permanent=args.permanent,
+    )
+
+    by_harness: dict[str, list[Session]] = {}
+    for s in sessions:
+        by_harness.setdefault(s.source_harness, []).append(s)
+
+    results: list[DeleteResult] = []
+    for hname, group in by_harness.items():
+        adapter = get_adapter(hname)
+        if not adapter.can_delete:
+            for s in group:
+                results.append(
+                    DeleteResult(
+                        harness=hname,
+                        session_id=s.session_id,
+                        title=s.title,
+                        status="error",
+                        error=f"Harness '{hname}' does not support deleting.",
+                    )
+                )
+            continue
+        results.extend(adapter.delete_sessions(group, del_opts))
+
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r.status] = counts.get(r.status, 0) + 1
+    exit_code = 1 if counts.get("error", 0) > 0 else 0
+
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "summary": counts,
+                    "results": [
+                        {
+                            "harness": r.harness,
+                            "session_id": r.session_id,
+                            "title": r.title,
+                            "status": r.status,
+                            "detail": r.detail,
+                            "removed_paths": r.removed_paths,
+                            "error": r.error,
+                        }
+                        for r in results
+                    ],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return exit_code
+
+    for r in results:
+        detail = r.error or r.detail or r.session_id
+        print(f"[{r.status}:{r.harness}] {r.session_id} -> {detail} | {r.title}")
+    print(f"Summary: {counts}")
+    return exit_code
+
+
 def build_parser(*, default_from: str = "all") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sessions-bridge",
@@ -260,6 +388,17 @@ def build_parser(*, default_from: str = "all") -> argparse.ArgumentParser:
     _add_source_filter_args(p_agy, default_from=default_from, allow_exports=True)
     _add_import_target_args(p_agy, require_to=False)
     p_agy.add_argument("--json", action="store_true", help="Print JSON output")
+
+    p_del = sub.add_parser("delete", aliases=["rm"], help="Delete sessions from one or all installed harnesses")
+    _add_source_filter_args(p_del, default_from=default_from, allow_exports=False)
+    p_del.add_argument("--target", default=None, help="Optional explicit target path / DB / directory")
+    p_del.add_argument("--db", default=None, help="Alias for --target (e.g., T3 statev2.sqlite path)")
+    p_del.add_argument("--all", dest="all_sessions", action="store_true", help="Allow deleting all matched sessions without a filter")
+    p_del.add_argument("-y", "--yes", action="store_true", help="Confirm deletion without interactive prompt")
+    p_del.add_argument("--dry-run", action="store_true", help="Preview without deleting files or modifying databases")
+    p_del.add_argument("--permanent", action="store_true", help="Permanently remove files instead of moving to macOS Trash")
+    p_del.add_argument("--no-backup", action="store_true", help="Skip automatic SQLite/index backups before deleting")
+    p_del.add_argument("--json", action="store_true", help="Print JSON output")
 
     return parser
 
@@ -370,6 +509,9 @@ def main(argv: Optional[list[str]] = None, *, default_from: str = "all") -> int:
 
     if args.command == "import-agy":
         return _run_import(args, "antigravity", default_from)
+
+    if args.command in ("delete", "rm"):
+        return _run_delete(args, default_from)
 
     return 1
 

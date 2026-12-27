@@ -69,7 +69,7 @@ final class BridgeRunner {
         throw BridgeError.engineNotFound
     }
 
-    func run(arguments: [String]) async throws -> Data {
+    func run(arguments: [String], allowExitCodes: Set<Int32> = [0]) async throws -> Data {
         let (scriptURL, workingDir) = try resolveScriptPath()
         let pythonPath = resolvePythonExecutable()
 
@@ -104,7 +104,7 @@ final class BridgeRunner {
             let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
 
-            if process.terminationStatus != 0 {
+            if !allowExitCodes.contains(process.terminationStatus) {
                 var errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if errText.contains("Traceback (most recent call last)") {
                     // The last line of a Python traceback is the one that says what went wrong.
@@ -261,6 +261,33 @@ final class BridgeRunner {
         let data = try await run(arguments: args)
         do {
             return try JSONDecoder().decode(ImportResponse.self, from: data)
+        } catch {
+            throw BridgeError.decodeFailed(error.localizedDescription)
+        }
+    }
+
+    func deleteSessions(
+        harnesses: [String],
+        sessionIds: [String],
+        dryRun: Bool,
+        permanent: Bool
+    ) async throws -> DeleteResponse {
+        var args = ["delete", "--json", "--from", harnesses.joined(separator: ",")]
+        for sid in sessionIds {
+            args += ["--session-id", sid]
+        }
+        if dryRun {
+            args.append("--dry-run")
+        } else {
+            args.append("--yes")
+        }
+        if permanent {
+            args.append("--permanent")
+        }
+
+        let data = try await run(arguments: args, allowExitCodes: [0, 1])
+        do {
+            return try JSONDecoder().decode(DeleteResponse.self, from: data)
         } catch {
             throw BridgeError.decodeFailed(error.localizedDescription)
         }

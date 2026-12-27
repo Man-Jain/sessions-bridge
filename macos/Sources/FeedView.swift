@@ -317,6 +317,14 @@ private struct SelectionTray: View {
                     .buttonStyle(SBButtonStyle(kind: .quiet))
             }
             HStack(spacing: 8) {
+                if case .exportedFolder = vm.selection {} else {
+                    Button { vm.showDeleteSheet = true } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(SBButtonStyle(large: true))
+                    .help("Delete \(vm.checkedSessionIDs.count) selected sessions…")
+                    .accessibilityLabel("Delete selected sessions")
+                }
                 Button { vm.showExportSheet = true } label: { Text("Export…").frame(maxWidth: .infinity) }
                     .buttonStyle(SBButtonStyle(large: true))
                 Spacer(minLength: 0)

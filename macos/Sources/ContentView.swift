@@ -43,6 +43,9 @@ struct ContentView: View {
         .sheet(isPresented: $vm.showMigrateSheet) {
             MigrateSheet(vm: vm) { vm.showMigrateSheet = false }
         }
+        .sheet(isPresented: $vm.showDeleteSheet) {
+            DeleteSheet(vm: vm) { vm.showDeleteSheet = false }
+        }
         .sheet(isPresented: $vm.showUpdateSheet) {
             UpdateSheet(updater: vm.updater) { vm.showUpdateSheet = false }
         }
